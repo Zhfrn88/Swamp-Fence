@@ -1,0 +1,33 @@
+{
+  "name": "swamp-fence-wordfence-paired-benchmark-example",
+  "frozen_date": "2026-12-14",
+  "entries": [
+    {
+      "case_id": "CASE-001-VULN",
+      "split": "held_out_test",
+      "pair_group_id": "PAIR-001",
+      "plugin_slug": "example-settings-plugin",
+      "plugin_version": "1.4.0",
+      "source": "../cache/downloads/example-settings-plugin.1.4.0.zip",
+      "is_vulnerable": true,
+      "ground_truth": {
+        "cve_id": "CVE-2025-00001",
+        "cwe_id": 862,
+        "invariant_class": "unauthorized_state_mutation",
+        "vulnerable_file": "includes/class-rest-settings.php",
+        "vulnerable_symbol": "Rest_Settings::update_options",
+        "vulnerable_hook_or_route": "/wp-json/example/v1/settings"
+      }
+    },
+    {
+      "case_id": "CASE-001-PATCHED",
+      "split": "held_out_test",
+      "pair_group_id": "PAIR-001",
+      "plugin_slug": "example-settings-plugin",
+      "plugin_version": "1.4.1",
+      "source": "../cache/downloads/example-settings-plugin.1.4.1.zip",
+      "is_vulnerable": false,
+      "ground_truth": null
+    }
+  ]
+}

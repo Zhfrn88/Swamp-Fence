@@ -1,0 +1,21 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Lab runtime secrets, traces, snapshots, caches, local OMP overlays, and staged plugins (never commit)
+.omp/config.yml
+.omp/sf_config.json
+.omp/sessions/
+.omp/sessions_backup/
+cache/
+lab/.env
+lab/runtime/*
+!lab/runtime/.gitkeep
+lab/plugins-staging/*
+!lab/plugins-staging/.gitkeep
+engagements/
+reports/

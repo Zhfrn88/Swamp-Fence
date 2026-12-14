@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swamp-fence"
+version = "0.1.0"
+description = "OMP-orchestrated white-box WordPress vulnerability discovery and deterministic Docker lab verification framework"
+readme = "BLUEPRINT.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Swamp Fence Research" }
+]
+dependencies = []
+
+[project.scripts]
+sf = "sf.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sf*"]

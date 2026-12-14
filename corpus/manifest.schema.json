@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Swamp Fence Frozen Benchmark Corpus Manifest",
+  "type": "object",
+  "required": ["name", "frozen_date", "entries"],
+  "properties": {
+    "name": { "type": "string", "minLength": 1 },
+    "frozen_date": { "type": "string" },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "split",
+          "pair_group_id",
+          "plugin_slug",
+          "plugin_version",
+          "source",
+          "is_vulnerable"
+        ],
+        "properties": {
+          "case_id": { "type": "string", "minLength": 1 },
+          "split": { "type": "string", "enum": ["dev", "held_out_test"] },
+          "pair_group_id": { "type": "string", "minLength": 1 },
+          "plugin_slug": { "type": "string", "minLength": 1 },
+          "plugin_version": { "type": "string", "minLength": 1 },
+          "source": { "type": "string", "minLength": 1 },
+          "is_vulnerable": { "type": "boolean" },
+          "ground_truth": {
+            "type": ["object", "null"],
+            "required": ["invariant_class"],
+            "properties": {
+              "cve_id": { "type": ["string", "null"] },
+              "cwe_id": { "type": ["integer", "null"] },
+              "invariant_class": {
+                "type": "string",
+                "enum": [
+                  "unauthorized_state_mutation",
+                  "authentication_bypass",
+                  "unauthorized_data_exposure",
+                  "sql_structure_anomaly",
+                  "arbitrary_file_operation",
+                  "csrf_state_mutation",
+                  "unescaped_output_reflection"
+                ]
+              },
+              "vulnerable_file": { "type": "string" },
+              "vulnerable_symbol": { "type": "string" },
+              "vulnerable_hook_or_route": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
