@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
 
 from ..adapters.detector import WordPressEcosystemDetector
@@ -33,7 +34,7 @@ from ..store.ledger import (
     LLMCallRecord,
 )
 from ..wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
-from ..wp_slicer.runner import PhpAstRunner
+from ..wp_slicer.runner import PhpAstRunner, SlicerExecutionError
 from .config import SwampFenceConfig
 from .omp_bridge import LLMResponse, LLMTransport, OMPHeadlessBridge
 from .prompts import (
@@ -183,14 +184,21 @@ class SwampFenceOrchestrator:
         candidate_path = Path(str(target))
         if candidate_path.exists():
             resolved = candidate_path.resolve()
-            slug = plugin_slug_override or resolved.stem.split(".")[0].lower()
+            raw_slug = re.sub(r"\.[0-9].*$", "", resolved.stem).lower() if resolved.is_file() else resolved.name.lower()
+            clean_local = re.sub(r"[^a-z0-9_-]", "-", raw_slug).strip("-") or "target-plugin"
+            slug = plugin_slug_override or clean_local
             version = plugin_version_override or "local"
             return slug, version, resolved, None
 
         # Treat as WordPress.org plugin slug
         meta = self.wp_org.fetch_plugin_info(str(target))
         dl_dir = self.lab_config.repo_root / "cache" / "downloads"
-        primary_zip, _ = self.wp_org.download_plugin_zip(meta.slug, version=meta.version, dest_dir=dl_dir)
+        primary_zip, _ = self.wp_org.download_plugin_zip(
+            meta.slug,
+            version=meta.version,
+            dest_dir=dl_dir,
+            download_url=meta.download_link or None,
+        )
 
         prev_zip: Path | None = None
         if enable_patch_diff:
@@ -281,6 +289,11 @@ class SwampFenceOrchestrator:
         proj = project_slug or resolved_slug
         store = EngagementStore.for_project(self.lab_config.repo_root, proj)
 
+        software_type = "plugin"
+        if primary_source is not None:
+            stack_rep = WordPressEcosystemDetector().assert_wordfence_target(primary_source)
+            software_type = "theme" if stack_rep.target_kind == "wordpress_theme" else "plugin"
+
         # Retain Wordfence SQLite database on disk, but NEVER feed into Blind Discovery!
         wf_db = self.lab_config.repo_root / "cache" / "wordfence_index.sqlite3"
         wf_index = WordfenceAdvisoryIndex(wf_db)
@@ -290,10 +303,11 @@ class SwampFenceOrchestrator:
             else wf_index.lookup_plugin(
                 resolved_slug,
                 version=None if resolved_ver in ("local", "precomputed") else resolved_ver,
+                software_type=software_type,
             )
         )
 
-        # Provision plugin into Docker lab & load real fixture IDs if runtime verification is enabled
+        # Provision plugin/theme into Docker lab & load real fixture IDs if runtime verification is enabled
         lab_fixtures = dict(DEFAULT_LAB_FIXTURES)
         if verify_in_lab:
             if primary_source is not None:
@@ -305,7 +319,6 @@ class SwampFenceOrchestrator:
         # Execute v2 WordPress PKG + Security Invariant Discovery + PHP AST Slicer (0 LLM tokens, strictly blind)
         if precomputed_slices is None:
             assert primary_source is not None
-            stack_rep = WordPressEcosystemDetector().assert_wordfence_target(primary_source)
             store.slices_dir.mkdir(parents=True, exist_ok=True)
 
             wp_adapter = WordPressPhpAdapter()
@@ -352,8 +365,72 @@ class SwampFenceOrchestrator:
                 merged_sym_map = {**pkg_symbols_map, **ast_sym_map}
                 symbol_store = SymbolLookupStore(merged_sym_map)
 
+                # Deduplicate identical (hook_or_route, callback) slices between PKG Invariants & AST Slicer
+                dedup_map: dict[tuple[str, str], CompactSlice] = {}
+                for sl in inv_slices:
+                    ep_key = (
+                        str(sl.entrypoint.get("hook_or_route") or ""),
+                        str(sl.entrypoint.get("callback") or ""),
+                    )
+                    dedup_map[ep_key] = sl
+                for sl in ast_report.slices:
+                    ep_key = (
+                        str(sl.entrypoint.get("hook_or_route") or ""),
+                        str(sl.entrypoint.get("callback") or ""),
+                    )
+                    if ep_key not in dedup_map:
+                        dedup_map[ep_key] = sl
+                    else:
+                        existing = dedup_map[ep_key]
+                        merged_flags = list(existing.static_risk_flags)
+                        for f in sl.static_risk_flags:
+                            if f not in merged_flags:
+                                merged_flags.append(f)
+                        merged_sinks = list(existing.reachable_sinks) + [
+                            snk for snk in sl.reachable_sinks if snk not in existing.reachable_sinks
+                        ]
+                        merged_sources = list(existing.reachable_sources) + [
+                            src for src in sl.reachable_sources if src not in existing.reachable_sources
+                        ]
+                        seen_block_syms = {str(b.get("symbol") or "") for b in existing.code_blocks}
+                        merged_blocks = list(existing.code_blocks)
+                        merged_lines = existing.total_code_lines
+                        for blk in sl.code_blocks:
+                            bsym = str(blk.get("symbol") or "")
+                            if bsym and bsym not in seen_block_syms:
+                                seen_block_syms.add(bsym)
+                                merged_blocks.append(blk)
+                                merged_lines += len(str(blk.get("code") or "").splitlines())
+                        merged_exp = list(existing.expandable_callees) + [
+                            cal for cal in sl.expandable_callees
+                            if cal not in existing.expandable_callees and cal not in seen_block_syms
+                        ]
+                        merged_ep = dict(existing.entrypoint)
+                        if not merged_ep.get("permission_callback") and sl.entrypoint.get("permission_callback"):
+                            merged_ep["permission_callback"] = sl.entrypoint.get("permission_callback")
+                        high_impact = ("code_exec", "deserialization", "sqli", "file_ops")
+                        best_track = sl.track if (sl.track in high_impact and existing.track not in high_impact) else existing.track
+                        dedup_map[ep_key] = CompactSlice(
+                            slice_id=existing.slice_id,
+                            plugin_slug=existing.plugin_slug,
+                            track=best_track,
+                            severity_tier=existing.severity_tier,
+                            priority_score=max(existing.priority_score, sl.priority_score),
+                            entrypoint=merged_ep,
+                            call_chain=sl.call_chain if len(sl.call_chain) > len(existing.call_chain) else existing.call_chain,
+                            reachable_sinks=merged_sinks,
+                            reachable_sources=merged_sources,
+                            effective_guards=existing.effective_guards,
+                            static_risk_flags=merged_flags,
+                            code_blocks=merged_blocks,
+                            total_code_lines=merged_lines,
+                            expandable_callees=merged_exp,
+                            prior_patch_context=sl.prior_patch_context or existing.prior_patch_context,
+                            known_advisory_overlap=sl.known_advisory_overlap or existing.known_advisory_overlap,
+                        )
+
                 merged_slices = sorted(
-                    [*inv_slices, *ast_report.slices],
+                    dedup_map.values(),
                     key=lambda s: (-s.priority_score, s.slice_id),
                 )
                 slice_report = SliceReport(
@@ -374,7 +451,7 @@ class SwampFenceOrchestrator:
                     slices=merged_slices,
                 )
                 slice_report.save(store.slices_dir, merged_sym_map)
-            except LabError:
+            except (LabError, SlicerExecutionError):
                 if verify_in_lab:
                     raise
                 ep_total = sum(1 for sym in pkg_doc.symbols.values() if sym.is_entrypoint)
@@ -437,7 +514,13 @@ class SwampFenceOrchestrator:
                 final_run_status = "BUDGET_EXHAUSTED"
                 break
 
-            hyp_id = f"H-{idx_num:03d}-{slice_obj.slice_id.split('-')[-1]}"
+            run_tag = run_id.rsplit("_", 1)[-1][:6]
+            base_hyp_id = f"H-{idx_num:03d}-{run_tag}-{slice_obj.slice_id.split('-')[-1]}"
+            hyp_id = base_hyp_id
+            rev = 2
+            while store.hypothesis_exists(hyp_id):
+                hyp_id = f"{base_hyp_id}-r{rev}"
+                rev += 1
 
             # --- Stage 4A: @analyst Turn 1 ---
             allow_exp = bool(budget.allow_one_hop_symbol_expansion and slice_obj.expandable_callees)
@@ -467,10 +550,10 @@ class SwampFenceOrchestrator:
                     resp=resp_1,
                     decision="LLM_ERROR",
                 )
-                store.mark_slice_processed(run_id, slice_obj.slice_id, "ANALYST_LLM_ERROR")
                 if resp_1.fatal_gateway_error:
                     final_run_status = "GATEWAY_ERROR_PAUSED"
                     break
+                store.mark_slice_processed(run_id, slice_obj.slice_id, "ANALYST_LLM_ERROR")
                 continue
 
             try:
@@ -552,6 +635,9 @@ class SwampFenceOrchestrator:
                         resp=resp_2,
                         decision="LLM_ERROR",
                     )
+                    if resp_2.fatal_gateway_error:
+                        final_run_status = "GATEWAY_ERROR_PAUSED"
+                        break
                     store.mark_slice_processed(run_id, slice_obj.slice_id, "ANALYST_EXPAND_ERROR")
                     continue
 
@@ -670,6 +756,18 @@ class SwampFenceOrchestrator:
                     tokens_spent += sk_resp.total_tokens
                     calls_spent += 1
 
+                if sk_resp.fatal_gateway_error:
+                    self._record_turn(
+                        store,
+                        run_id=run_id,
+                        slice_id=slice_obj.slice_id,
+                        hypothesis_id=hyp_id,
+                        resp=sk_resp,
+                        decision="LLM_ERROR",
+                    )
+                    final_run_status = "GATEWAY_ERROR_PAUSED"
+                    break
+
                 try:
                     sk_dec = parse_skeptic_decision(
                         sk_resp.parsed_json,
@@ -733,7 +831,7 @@ class SwampFenceOrchestrator:
                     active_spec,
                     evidence_root=store.evidence_dir,
                 )
-            except SwampFenceError as exc:
+            except (SwampFenceError, ValueError) as exc:
                 store.record_non_confirmed_outcome(
                     hyp_id,
                     status=STATUS_ERROR,
@@ -774,21 +872,28 @@ class SwampFenceOrchestrator:
 
         for hyp_doc in confirmed:
             dos = dossier_gen.write_dossier(hyp_doc, store.reports_dir)
-            emitted_dossiers.append(dos.to_dict())
             nov = novelty_assessor.assess(
                 hyp_doc,
                 severity_rating=dos.cvss.rating,
                 patch_diff=post_patch_report,
             )
             novelty_records.append(nov.to_dict())
+            if nov.public_disclosure_status == "PUBLIC_ADVISORY_EXISTS":
+                updated_dup = store.mark_post_freeze_duplicate(
+                    str(hyp_doc["hypothesis_id"]),
+                    nov.related_advisories,
+                )
+                dos = dossier_gen.write_dossier(updated_dup, store.reports_dir)
+            emitted_dossiers.append(dos.to_dict())
 
+        final_confirmed = store.list_hypotheses(run_id=run_id, status=STATUS_CONFIRMED)
         return PipelineRunResult(
             run_id=run_id,
             project_slug=proj,
             plugin_slug=resolved_slug,
             plugin_version=resolved_ver,
             run_status=final_run_status,
-            confirmed_findings=confirmed,
+            confirmed_findings=final_confirmed,
             dossiers=emitted_dossiers,
             post_freeze_novelty=novelty_records,
             summary=store.summary(run_id),
@@ -842,15 +947,32 @@ class SwampFenceOrchestrator:
                 campaign_status = "CAMPAIGN_BUDGET_REACHED"
                 break
 
-            run_res = self.run_target(
-                target_item,
-                mode="bounty_hunt",
-                verify_in_lab=verify_in_lab,
-                enable_skeptic=True,
-                enable_patch_diff=True,
-                blind_discovery_mode=True,
-                use_llm_cache=use_llm_cache,
-            )
+            try:
+                run_res = self.run_target(
+                    target_item,
+                    mode="bounty_hunt",
+                    verify_in_lab=verify_in_lab,
+                    enable_skeptic=True,
+                    enable_patch_diff=True,
+                    blind_discovery_mode=True,
+                    use_llm_cache=use_llm_cache,
+                )
+            except SwampFenceError as exc:
+                plugin_runs.append(
+                    {
+                        "plugin_slug": str(target_item),
+                        "plugin_version": "error",
+                        "run_id": "",
+                        "run_status": "TARGET_ERROR",
+                        "tokens_used": 0,
+                        "confirmed_total": 0,
+                        "novel_confirmed_count": 0,
+                        "outcome": "RUN_ERROR",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
             run_tokens = int((run_res.summary or {}).get("budget_usage", {}).get("tokens_used") or 0)
             campaign_tokens += run_tokens
 
@@ -863,7 +985,10 @@ class SwampFenceOrchestrator:
 
             eligible_this_plugin: list[dict[str, Any]] = []
             eligible_dossiers_this_plugin: list[dict[str, Any]] = []
-            had_known_duplicate = False
+            had_known_duplicate = any(
+                (n.get("orthogonal_statuses") or {}).get("public_disclosure_status") == "PUBLIC_ADVISORY_EXISTS"
+                for n in run_res.post_freeze_novelty
+            )
 
             for hyp in run_res.confirmed_findings:
                 hid = str(hyp.get("hypothesis_id") or "")
@@ -879,8 +1004,8 @@ class SwampFenceOrchestrator:
                 integrity_blk = oracle_blk.get("plugin_integrity") or oracle_detail.get("plugin_integrity") or {}
 
                 # Enforce cryptographic unmodified-plugin proof whenever verified in Docker lab
-                if verify_in_lab and integrity_blk:
-                    if not integrity_blk.get("plugin_unmodified_verified", False):
+                if verify_in_lab:
+                    if not integrity_blk or not integrity_blk.get("plugin_unmodified_verified", False):
                         continue
 
                 if pub_status == "PUBLIC_ADVISORY_EXISTS":
@@ -904,7 +1029,7 @@ class SwampFenceOrchestrator:
                     "run_id": run_res.run_id,
                     "run_status": run_res.run_status,
                     "tokens_used": run_tokens,
-                    "confirmed_total": len(run_res.confirmed_findings),
+                    "confirmed_total": len(run_res.confirmed_findings) + (1 if had_known_duplicate and not run_res.confirmed_findings else 0),
                     "novel_confirmed_count": len(eligible_this_plugin),
                     "outcome": outcome_tag,
                 }
@@ -923,6 +1048,10 @@ class SwampFenceOrchestrator:
                 campaign_status = "NOVEL_BUG_CONFIRMED"
                 if stop_on_first_novel_confirmed:
                     break
+
+            if run_res.run_status == "GATEWAY_ERROR_PAUSED":
+                campaign_status = "GATEWAY_ERROR_PAUSED"
+                break
 
         return CampaignRunResult(
             campaign_status=campaign_status,

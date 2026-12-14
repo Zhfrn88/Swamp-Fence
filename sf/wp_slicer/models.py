@@ -125,7 +125,7 @@ class SymbolLookupStore:
             raise ValueError(f"Format symbol_index.json tidak valid: {symbol_index_path}")
         return cls(raw)
 
-    def expand_symbol(self, symbol_id: str, *, max_lines: int = 120) -> dict[str, Any] | None:
+    def expand_symbol(self, symbol_id: str, *, max_lines: int = 220) -> dict[str, Any] | None:
         rec = self._symbols.get(symbol_id)
         if not isinstance(rec, dict):
             return None

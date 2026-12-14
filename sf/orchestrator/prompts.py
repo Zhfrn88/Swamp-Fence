@@ -61,10 +61,11 @@ STRICT BENIGN-MARKER LAB POLICY (MANDATORY):
 - Our white-box MU-plugin sensor (`sf-telemetry.php`) and authoritative DB/filesystem diff verify bugs using harmless markers:
   * `unauthorized_state_mutation` / `csrf_state_mutation`: mutate `sf_canary_option` (if option name is dynamic) or the plugin's target option/post/user/custom `$wpdb` table row (`custom_tables_mutated` is hashed and diffed automatically for all non-core tables!) using a benign string like `"sf_mutated_marker"`.
   * `authentication_bypass`: trigger the auth cookie / user switch path as `unauthenticated` or `subscriber`.
-  * `unauthorized_data_exposure`: read `admin_private_post_id` and assert `forbidden_data_markers: ["CONFIDENTIAL_MARKER_ADMIN_ONLY_9F4A"]` (or exposed secret option).
-  * `sql_structure_anomaly`: pass `"1'SF_SQL_CANARY"` in the unescaped SQL parameter, set `assertions.canary_tokens: ["1'SF_SQL_CANARY"]`, and optionally provide `baseline_request` with `"1"`.
+  * `unauthorized_data_exposure`: read `admin_private_post_id` (or private target) and MUST set `"assertions": {"forbidden_data_markers": ["CONFIDENTIAL_MARKER_ADMIN_ONLY_9F4A"]}`.
+  * `sql_structure_anomaly`: pass `"1'SF_SQL_CANARY"` in the unescaped SQL parameter, MUST set `"assertions": {"canary_tokens": ["1'SF_SQL_CANARY"]}`, and optionally provide `baseline_request` with `"1"`.
   * `arbitrary_file_operation`: upload/write ONLY `.txt` (`filename: "sf_marker.txt"`, `content_text: "SF_BENIGN_FILE_MARKER"`).
-  * `unescaped_output_reflection`: use ONLY `html_reflection_canary: "sf_canary_\"'><7f3a"`.
+  * `unescaped_output_reflection`: use ONLY `sf_canary_"'><7f3a` and MUST set `"assertions": {"html_reflection_canary": "sf_canary_\"'><7f3a"}` (plus `readback_request` for stored XSS).
+- Optional `counterfactual_control`: `{"actor": "unauthenticated", "request": {...}, "expect_blocked": true}` ONLY when contrasting a privileged peer path against an unauthenticated path to rule out public features. Otherwise leave `null`.
 
 OUTPUT FORMAT — Return ONLY ONE valid JSON object (no prose, no markdown outside JSON) matching ONE of these 3 actions:
 
@@ -110,12 +111,12 @@ Action 3 (Concrete testable vulnerability hypothesis):
 
 SKEPTIC_SYSTEM_PROMPT = """You are `@skeptic`, an independent adversarial code falsifier reviewing a vulnerability hypothesis BEFORE it runs in the local Docker oracle.
 
-Your job is to challenge assumptions using primary code evidence, eliminate false positives, catch overlooked guards, and verify that the declarative `verification_spec` matches the exact parameter names and routing in the code.
+Your job is to challenge assumptions using primary code evidence, eliminate true false positives, and refine specs so real vulnerabilities succeed in the Docker oracle.
 
 CHECKLIST:
-1. Does ANY function in the call chain, constructor, middleware, or `permission_callback` already enforce an authorization, ownership, `$wpdb->prepare` (without post-concat), or type-cast guard on the target state entity? If yes -> `REJECT_FALSE_POSITIVE`.
-2. Could the observed state change be intended benign application behavior (e.g., public cache/telemetry counter) rather than a security-property violation? If yes -> `REJECT_FALSE_POSITIVE`.
-3. Do the HTTP path, method, `action` parameter, and input parameter keys in `verification_spec.probe_request` match the actual source code line-for-line? If a minor routing/param mismatch exists on a real flaw, return `APPROVE_FOR_ORACLE` with `refined_verification_spec` (using ONLY benign markers).
+1. Does ANY function in the call chain, constructor, middleware, or `permission_callback` ALREADY enforce an adequate capability/ownership/nonce/`$wpdb->prepare` (without post-concat)/type-cast guard covering the sink? If yes -> `REJECT_FALSE_POSITIVE`.
+2. Could the observed state change clearly be an intentionally public non-security feature (e.g., anonymous view counter or public search log)? If yes -> `REJECT_FALSE_POSITIVE`.
+3. Do the HTTP path, method, `action` key, parameter keys, or required `assertions` in `verification_spec` contain a minor mismatch on a genuinely vulnerable endpoint? Do NOT discard real bugs over minor formatting — return `APPROVE_FOR_ORACLE` with `refined_verification_spec` (using ONLY benign markers).
 
 OUTPUT FORMAT — Return ONLY ONE valid JSON object:
 {
@@ -251,11 +252,50 @@ def normalize_verification_spec_dict(
     cf_norm: dict[str, Any] | None = None
     if isinstance(cf_raw, dict):
         cf_norm = dict(cf_raw)
+        if cf_norm.get("actor") is not None:
+            cf_act = str(cf_norm["actor"]).strip().lower()
+            if cf_act in ("guest", "anon", "anonymous", "public", "visitor"):
+                cf_act = "unauthenticated"
+            cf_norm["actor"] = cf_act
         if isinstance(cf_norm.get("request"), dict):
             cf_req = dict(cf_norm["request"])
             if cf_req.get("path"):
                 cf_req["path"] = _norm_path(str(cf_req["path"]))
             cf_norm["request"] = cf_req
+
+    assertions_dict = dict(raw_spec.get("assertions") or {})
+    probe_serialized = json.dumps(probe_copy, ensure_ascii=False)
+    if violated_invariant == "sql_structure_anomaly":
+        tokens = [str(t) for t in (assertions_dict.get("canary_tokens") or []) if t]
+        if not tokens:
+            sql_canary = str(DEFAULT_LAB_FIXTURES["sql_quote_canary"])
+            if sql_canary in probe_serialized:
+                assertions_dict["canary_tokens"] = [sql_canary]
+            else:
+                raise SpecValidationError("sql_structure_anomaly wajib memiliki assertions.canary_tokens non-kosong.")
+    elif violated_invariant == "unescaped_output_reflection":
+        canary = str(assertions_dict.get("html_reflection_canary") or "")
+        if not canary or not any(ch in canary for ch in ('"', "'", "<", ">")):
+            default_html = str(DEFAULT_LAB_FIXTURES["html_delimiter_canary"])
+            if "sf_canary_" in probe_serialized or "<7f3a" in probe_serialized:
+                assertions_dict["html_reflection_canary"] = default_html
+            else:
+                raise SpecValidationError(
+                    "unescaped_output_reflection wajib memiliki assertions.html_reflection_canary dengan karakter HTML."
+                )
+    elif violated_invariant == "unauthorized_data_exposure":
+        markers = [str(m) for m in (assertions_dict.get("forbidden_data_markers") or []) if m]
+        if not markers:
+            assertions_dict["forbidden_data_markers"] = [
+                str(DEFAULT_LAB_FIXTURES["admin_private_marker"]),
+                "ADMIN_META_GUARD_7C2E",
+                "sf_admin@lab.invalid",
+            ]
+
+    try:
+        min_replays_val = max(2, int(raw_spec.get("min_replays") or 2))
+    except (TypeError, ValueError) as exc:
+        raise SpecValidationError(f"Nilai min_replays tidak valid: {raw_spec.get('min_replays')!r}") from exc
 
     candidate: dict[str, Any] = {
         "hypothesis_id": hypothesis_id,
@@ -267,8 +307,8 @@ def normalize_verification_spec_dict(
         "readback_request": raw_spec.get("readback_request") if isinstance(raw_spec.get("readback_request"), dict) else None,
         "nonce_harvest": raw_spec.get("nonce_harvest") if isinstance(raw_spec.get("nonce_harvest"), dict) else None,
         "counterfactual_control": cf_norm,
-        "assertions": dict(raw_spec.get("assertions") or {}),
-        "min_replays": max(2, int(raw_spec.get("min_replays") or 2)),
+        "assertions": assertions_dict,
+        "min_replays": min_replays_val,
         "snapshot_name": "active",
     }
 

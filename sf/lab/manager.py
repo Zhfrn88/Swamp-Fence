@@ -306,6 +306,45 @@ class DockerLabManager:
 
         raise LabError(f"Tipe path plugin tidak didukung: {src}")
 
+    @staticmethod
+    def _inspect_archive_layout(zip_path: Path, default_slug: str) -> tuple[str, str]:
+        """Inspect a staged .zip to determine `(top_level_dir_name, 'themes'|'plugins')` without extracting."""
+        dir_name = default_slug
+        is_theme = False
+        has_plugin_header = False
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                top_dirs: set[str] = set()
+                for info in zf.infolist():
+                    norm = info.filename.replace("\\", "/").strip("/")
+                    if not norm:
+                        continue
+                    top_seg = norm.split("/", 1)[0]
+                    top_dirs.add(top_seg)
+                    low = norm.lower()
+                    if low.endswith("/style.css") or low == "style.css":
+                        try:
+                            head = zf.read(info)[:4096].decode("utf-8", errors="replace")
+                            if re.search(r"Theme Name\s*:\s*\S+", head, re.IGNORECASE):
+                                is_theme = True
+                        except Exception:
+                            pass
+                    elif low.endswith(".php") and norm.count("/") <= 1:
+                        try:
+                            head = zf.read(info)[:4096].decode("utf-8", errors="replace")
+                            if re.search(r"Plugin Name\s*:\s*\S+", head, re.IGNORECASE):
+                                has_plugin_header = True
+                        except Exception:
+                            pass
+                if len(top_dirs) == 1:
+                    only = next(iter(top_dirs))
+                    if _VALID_IDENTIFIER_RE.match(only):
+                        dir_name = only
+        except zipfile.BadZipFile:
+            pass
+        kind = "themes" if (is_theme and not has_plugin_header) else "plugins"
+        return dir_name, kind
+
     def install_plugin(
         self,
         source: Path | str,
@@ -315,19 +354,21 @@ class DockerLabManager:
         snapshot_as_active: bool = True,
         reset_core_first: bool = True,
     ) -> dict[str, Any]:
-        """Reset to clean core_baseline, install target plugin into lab, and save `active` snapshot."""
+        """Reset to clean core_baseline, install target plugin/theme into lab, and save `active` snapshot."""
         if reset_core_first:
             self.reset("core_baseline", clear_traces=True)
 
         resolved_slug, staged_zip = self._stage_plugin_archive(Path(source), slug_hint=slug)
+        installed_dir_name, wp_content_subdir = self._inspect_archive_layout(staged_zip, resolved_slug)
         container_zip = f"/sf-staging/{staged_zip.name}"
 
-        install_args = ["plugin", "install", container_zip, "--force"]
+        wp_subcmd = "theme" if wp_content_subdir == "themes" else "plugin"
+        install_args = [wp_subcmd, "install", container_zip, "--force"]
         if activate:
             install_args.append("--activate")
         self.wp_cli(*install_args, timeout=120)
 
-        # Ensure www-data owns installed plugin files for realistic runtime permissions
+        # Ensure www-data owns installed plugin/theme files for realistic runtime permissions
         self._run_cmd(
             self._compose_argv(
                 "exec",
@@ -336,21 +377,26 @@ class DockerLabManager:
                 "chown",
                 "-R",
                 "www-data:www-data",
-                "/var/www/html/wp-content/plugins",
+                f"/var/www/html/wp-content/{wp_content_subdir}",
             ),
             timeout=30,
             check=True,
         )
 
         snap_info = self.snapshot("active") if snapshot_as_active else None
-        plugin_list_raw = self.wp_cli("plugin", "list", "--format=json", timeout=30)
-        plugins = json.loads(plugin_list_raw) if plugin_list_raw else []
+        list_raw = self.wp_cli(wp_subcmd, "list", "--format=json", timeout=30)
+        plugins = json.loads(list_raw) if list_raw else []
 
-        # Record immutable cryptographic tree SHA-256 of the installed vanilla plugin (Zero-Modification Proof)
+        # Record immutable cryptographic tree SHA-256 of the installed vanilla target (Zero-Modification Proof)
         archive_sha256 = hashlib.sha256(staged_zip.read_bytes()).hexdigest()
-        tree_sha256 = self.compute_installed_plugin_tree_sha256(resolved_slug)
+        tree_sha256 = self.compute_installed_plugin_tree_sha256(
+            installed_dir_name,
+            wp_content_subdir=wp_content_subdir,
+        )
         integrity_doc = {
             "slug": resolved_slug,
+            "installed_dir_name": installed_dir_name,
+            "wp_content_subdir": wp_content_subdir,
             "original_archive_sha256": archive_sha256,
             "baseline_plugin_tree_sha256": tree_sha256,
         }
@@ -362,6 +408,8 @@ class DockerLabManager:
         return {
             "ok": True,
             "slug": resolved_slug,
+            "installed_dir_name": installed_dir_name,
+            "wp_content_subdir": wp_content_subdir,
             "staged_zip": str(staged_zip),
             "original_archive_sha256": archive_sha256,
             "baseline_plugin_tree_sha256": tree_sha256,
@@ -370,43 +418,64 @@ class DockerLabManager:
             "installed_plugins": plugins,
         }
 
-    def compute_installed_plugin_tree_sha256(self, slug: str) -> str:
-        """Compute canonical SHA-256 tree digest of `/var/www/html/wp-content/plugins/<slug>` inside container."""
-        if not _VALID_IDENTIFIER_RE.match(slug):
-            raise LabError(f"Slug plugin tidak valid: {slug!r}")
+    def compute_installed_plugin_tree_sha256(
+        self,
+        dir_name: str,
+        *,
+        wp_content_subdir: str = "plugins",
+    ) -> str:
+        """Compute canonical SHA-256 tree digest of `/var/www/html/wp-content/<plugins|themes>/<dir_name>` inside container."""
+        if not _VALID_IDENTIFIER_RE.match(dir_name):
+            raise LabError(f"Nama direktori target tidak valid: {dir_name!r}")
+        if wp_content_subdir not in ("plugins", "themes"):
+            raise LabError(f"Subdir wp-content tidak valid: {wp_content_subdir!r}")
         script = (
-            'set -e; PDIR="/var/www/html/wp-content/plugins/$1"; '
+            'set -e; PDIR="/var/www/html/wp-content/$1/$2"; '
             'if [ ! -d "$PDIR" ]; then echo MISSING; exit 2; fi; '
-            'cd "$PDIR" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | awk \'{print $1}\''
+            'cd "$PDIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | awk \'{print $1}\''
         )
         proc = self._run_cmd(
-            self._compose_argv("exec", "-T", self.config.wp_service, "bash", "-c", script, "_", slug),
+            self._compose_argv(
+                "exec",
+                "-T",
+                self.config.wp_service,
+                "bash",
+                "-c",
+                script,
+                "_",
+                wp_content_subdir,
+                dir_name,
+            ),
             timeout=30,
             check=True,
         )
         digest = proc.stdout.strip().splitlines()[-1].strip()
         if len(digest) != 64:
-            raise LabError(f"Digest SHA-256 tree plugin {slug!r} tidak valid: {digest!r}")
+            raise LabError(f"Digest SHA-256 tree target {dir_name!r} tidak valid: {digest!r}")
         return digest
 
     def assert_plugin_unmodified(self, slug: str) -> dict[str, Any]:
-        """Verify 0 bytes of the installed WordPress plugin code have been modified since vanilla installation."""
+        """Verify 0 bytes of the installed WordPress plugin/theme code have been modified since vanilla installation."""
         integrity_file = self.config.runtime_dir / f"plugin_integrity_{slug}.json"
         if not integrity_file.is_file():
             raise InvariantViolationError(
-                f"Baseline integritas kode asli plugin {slug!r} tidak ditemukan di {integrity_file}."
+                f"Baseline integritas kode asli target {slug!r} tidak ditemukan di {integrity_file}."
             )
         baseline_doc = json.loads(integrity_file.read_text(encoding="utf-8"))
         expected_sha = str(baseline_doc.get("baseline_plugin_tree_sha256") or "")
-        live_sha = self.compute_installed_plugin_tree_sha256(slug)
+        dir_name = str(baseline_doc.get("installed_dir_name") or slug)
+        subdir = str(baseline_doc.get("wp_content_subdir") or "plugins")
+        live_sha = self.compute_installed_plugin_tree_sha256(dir_name, wp_content_subdir=subdir)
         if live_sha != expected_sha:
             raise InvariantViolationError(
-                f"PELANGGARAN KODE ASLI PLUGIN: isi direktori plugin {slug!r} berubah! "
+                f"PELANGGARAN KODE ASLI TARGET: isi direktori {subdir}/{dir_name!r} berubah! "
                 f"(expected={expected_sha}, actual={live_sha}). Bukti ditolak!"
             )
         return {
             "plugin_unmodified_verified": True,
             "slug": slug,
+            "installed_dir_name": dir_name,
+            "wp_content_subdir": subdir,
             "original_archive_sha256": str(baseline_doc.get("original_archive_sha256") or ""),
             "plugin_tree_sha256": live_sha,
         }

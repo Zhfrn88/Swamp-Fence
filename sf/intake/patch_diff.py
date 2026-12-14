@@ -19,7 +19,7 @@ _SECURITY_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("integer_cast", re.compile(r"\b(?:absint|intval)\s*\(|\(\s*int\s*\)")),
     ("wp_sanitizer", re.compile(r"\bsanitize_[a-z0-9_]+\s*\(")),
     ("output_escape", re.compile(r"\b(?:esc_html|esc_attr|esc_url|esc_js|esc_textarea|wp_kses(?:_post)?)\s*\(")),
-    ("path_or_mime_guard", re.compile(r"\b(?:realpath|wp_check_filetype(?:_and_ext)?| sanitize_file_name)\s*\(")),
+    ("path_or_mime_guard", re.compile(r"\b(?:realpath|wp_check_filetype(?:_and_ext)?|sanitize_file_name)\s*\(")),
     ("rest_permission_cb", re.compile(r"['\"]permission_callback['\"]\s*=>")),
 )
 

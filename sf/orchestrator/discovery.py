@@ -163,7 +163,8 @@ _QUANT_PENALTY_TOKENS: dict[str, int] = {
 
 
 def _score_model(model: OMPModel, *, prefer_fast: bool = False) -> float:
-    sel = model.selector.lower()
+    # Score only the model segment after gateway prefix so provider names like 'opusgate/' do not skew model ranking
+    sel = model.selector.lower().split("/", 1)[-1]
     score = 0.0
     table = _FAST_BOOST_TOKENS if prefer_fast else _REASONING_BOOST_TOKENS
     for tok, bonus in table.items():

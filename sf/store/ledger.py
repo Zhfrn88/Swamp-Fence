@@ -745,6 +745,58 @@ class EngagementStore:
         self.checkpoint_state(run_id)
         return doc
 
+    def hypothesis_exists(self, hypothesis_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM hypotheses WHERE hypothesis_id = ?",
+                (hypothesis_id,),
+            ).fetchone()
+        return row is not None
+
+    def mark_post_freeze_duplicate(
+        self,
+        hypothesis_id: str,
+        advisories: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Mark a post-freeze confirmed finding as a public Wordfence duplicate after evidence freeze."""
+        with self._connect() as conn:
+            hyp = conn.execute(
+                "SELECT run_id FROM hypotheses WHERE hypothesis_id = ?",
+                (hypothesis_id,),
+            ).fetchone()
+            if hyp is None:
+                raise KeyError(f"Hipotesis tidak ditemukan: {hypothesis_id!r}")
+            conn.execute(
+                """
+                UPDATE hypotheses
+                SET is_known_duplicate = 1,
+                    duplicate_advisories_json = ?,
+                    status = ?,
+                    updated_at = ?
+                WHERE hypothesis_id = ?
+                """,
+                (
+                    json.dumps(advisories, ensure_ascii=False),
+                    STATUS_DUPLICATE_SKIPPED,
+                    _utc_now_iso(),
+                    hypothesis_id,
+                ),
+            )
+            confirmed_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM hypotheses WHERE run_id = ? AND status = ?",
+                    (hyp["run_id"], STATUS_CONFIRMED),
+                ).fetchone()[0]
+            )
+            conn.execute(
+                "UPDATE runs SET confirmed_count = ? WHERE run_id = ?",
+                (confirmed_total, hyp["run_id"]),
+            )
+            run_id = str(hyp["run_id"])
+        doc = self._sync_hypothesis_mirror(hypothesis_id)
+        self.checkpoint_state(run_id)
+        return doc
+
     def get_hypothesis(self, hypothesis_id: str) -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute(

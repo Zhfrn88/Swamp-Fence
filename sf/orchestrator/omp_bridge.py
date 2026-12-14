@@ -19,6 +19,7 @@ from .discovery import locate_omp_binary
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<(?:think|reasoning|thought)>.*?</(?:think|reasoning|thought)>", re.DOTALL | re.IGNORECASE)
 
 
 def _try_parse_json_dict(blob: str) -> dict[str, Any] | None:
@@ -43,26 +44,12 @@ def _try_parse_json_dict(blob: str) -> dict[str, Any] | None:
     return None
 
 
-def extract_first_json_object(text: str) -> dict[str, Any] | None:
-    """Extract the primary structured JSON object from raw, fenced, or prose-wrapped model output."""
-    raw = (text or "").strip()
-    if not raw:
-        return None
-
-    direct = _try_parse_json_dict(raw)
-    if direct is not None:
-        return direct
-
-    for match in _FENCE_RE.finditer(raw):
-        fenced = _try_parse_json_dict(match.group(1))
-        if fenced is not None:
-            return fenced
-
-    # Balanced top-level `{...}` scanner immune to braces inside quoted JSON strings
-    n = len(raw)
+def _scan_balanced_json_objects(text: str) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    n = len(text)
     i = 0
     while i < n:
-        if raw[i] != "{":
+        if text[i] != "{":
             i += 1
             continue
         depth = 0
@@ -71,7 +58,7 @@ def extract_first_json_object(text: str) -> dict[str, Any] | None:
         j = i
         end_idx = -1
         while j < n:
-            ch = raw[j]
+            ch = text[j]
             if in_str:
                 if escaped:
                     escaped = False
@@ -92,10 +79,44 @@ def extract_first_json_object(text: str) -> dict[str, Any] | None:
 
         if end_idx == -1:
             break
-        candidate = _try_parse_json_dict(raw[i : end_idx + 1])
+        candidate = _try_parse_json_dict(text[i : end_idx + 1])
         if candidate is not None:
-            return candidate
+            found.append(candidate)
         i = end_idx + 1
+    return found
+
+
+def extract_first_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the primary decision JSON object from raw, `<think>`-wrapped, fenced, or prose model output."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    stripped_think = _THINK_BLOCK_RE.sub("", raw).strip()
+    search_order = [stripped_think, raw] if stripped_think and stripped_think != raw else [raw]
+
+    for target in search_order:
+        direct = _try_parse_json_dict(target)
+        if direct is not None:
+            return direct
+
+        fenced_candidates: list[dict[str, Any]] = []
+        for match in _FENCE_RE.finditer(target):
+            fenced = _try_parse_json_dict(match.group(1))
+            if fenced is not None:
+                fenced_candidates.append(fenced)
+        if fenced_candidates:
+            for fc in reversed(fenced_candidates):
+                if "decision" in fc:
+                    return fc
+            return fenced_candidates[-1]
+
+        balanced = _scan_balanced_json_objects(target)
+        if balanced:
+            for bc in reversed(balanced):
+                if "decision" in bc:
+                    return bc
+            return balanced[0]
 
     return None
 
@@ -207,7 +228,7 @@ class OMPHeadlessBridge:
         cache_dir: Path,
         *,
         timeout_sec: int = 180,
-        max_json_retries: int = 1,
+        max_json_retries: int = 2,
     ) -> None:
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)

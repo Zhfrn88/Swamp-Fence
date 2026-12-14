@@ -17,6 +17,7 @@ _TRACK_BASE_IMPACT: dict[str, float] = {
     "auth_priv_esc": 48.0,
     "sqli": 47.0,
     "file_ops": 45.0,
+    "data_exposure": 43.0,
     "idor_post_mutation": 32.0,
     "xss_echo": 28.0,
     "xss_csrf": 26.0,
@@ -31,8 +32,8 @@ class StaticSliceAnalyzer:
     def __init__(
         self,
         *,
-        max_call_depth: int = 6,
-        max_lines_per_slice: int = 220,
+        max_call_depth: int = 8,
+        max_lines_per_slice: int = 360,
     ) -> None:
         self.max_call_depth = max_call_depth
         self.max_lines_per_slice = max_lines_per_slice

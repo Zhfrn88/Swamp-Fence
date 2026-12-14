@@ -450,7 +450,7 @@ const SF_STRONG_ADMIN_CAPS = [
 /**
  * Extract line slice from parsed file lines (1-indexed inclusive).
  */
-function sf_slice_source(SF_PluginIndex $idx, string $relFile, int $startLine, int $endLine, int $maxLines = 180): string {
+function sf_slice_source(SF_PluginIndex $idx, string $relFile, int $startLine, int $endLine, int $maxLines = 260): string {
     $lines = $idx->parsedFiles[$relFile]['lines'] ?? [];
     if (empty($lines) || $startLine < 1) {
         return '';
@@ -696,16 +696,33 @@ function sf_analyze_callable_body(
             if (in_array($mLow, ['query', 'get_results', 'get_row', 'get_var', 'get_col'], true) && $isWpdbReceiver) {
                 $arg0 = (!empty($node->args) && $node->args[0] instanceof Arg) ? $node->args[0]->value : null;
                 $prepared = $checkExprIsPrepare($arg0);
+                $touchesInput = $exprTouchesUserInput($arg0);
                 $sinks[] = [
                     'track'       => 'sqli',
                     'sink'        => '$wpdb->' . $mName,
                     'is_prepared' => $prepared,
-                    'direct_input'=> $exprTouchesUserInput($arg0),
+                    'direct_input'=> $touchesInput,
                     'line'        => $line,
                 ];
+                if ($prepared && $touchesInput && $mLow !== 'query') {
+                    // Prepared user-controlled lookup can still expose unauthorized records (IDOR / CWE-639)
+                    $sinks[] = [
+                        'track'        => 'data_exposure',
+                        'sink'         => '$wpdb->' . $mName . '_read',
+                        'direct_input' => true,
+                        'line'         => $line,
+                    ];
+                }
                 if (!$prepared) {
                     $flags['RAW_WPDB_QUERY'] = true;
                 }
+            } elseif (in_array($mLow, ['insert', 'update', 'delete', 'replace'], true) && $isWpdbReceiver) {
+                $sinks[] = [
+                    'track'        => 'auth_priv_esc',
+                    'sink'         => '$wpdb->' . $mName,
+                    'direct_input' => $exprTouchesUserInput($node),
+                    'line'         => $line,
+                ];
             }
 
             // Role/capability mutation methods on WP_User (`$user->set_role('administrator')`, `$user->add_cap(...)`)
@@ -922,6 +939,15 @@ function sf_analyze_callable_body(
                     'sink'  => $fnLow,
                     'line'  => $line,
                 ];
+            } elseif (in_array($fnLow, ['get_post_meta', 'get_user_meta', 'get_users', 'get_userdata', 'get_user_by', 'get_option', 'get_site_option'], true)) {
+                if ($exprTouchesUserInput($node) || in_array($fnLow, ['get_users', 'get_userdata', 'get_user_by'], true)) {
+                    $sinks[] = [
+                        'track'        => 'data_exposure',
+                        'sink'         => $fnLow,
+                        'direct_input' => $exprTouchesUserInput($node),
+                        'line'         => $line,
+                    ];
+                }
             }
 
             // Plugin-internal function call edge
@@ -1121,6 +1147,14 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
             $epKind = 'wp_ajax';
             $auth   = 'authenticated';
             $actionName = substr($hook, strlen('wp_ajax_'));
+        } elseif (strpos($hook, 'wc_ajax_') === 0) {
+            $epKind = 'wp_ajax_nopriv';
+            $auth   = 'unauthenticated';
+            $actionName = substr($hook, strlen('wc_ajax_'));
+        } elseif (strpos($hook, 'woocommerce_api_') === 0) {
+            $epKind = 'wp_ajax_nopriv';
+            $auth   = 'unauthenticated';
+            $actionName = substr($hook, strlen('woocommerce_api_'));
         } elseif (strpos($hook, 'admin_post_nopriv_') === 0) {
             $epKind = 'admin_post_nopriv';
             $auth   = 'unauthenticated';
@@ -1180,6 +1214,33 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
             'registered_file'     => $ctx['file'],
             'registered_line'     => $line,
         ];
+        return;
+    }
+
+    if ($fnLow === 'register_block_type' && count($call->args) >= 2 && $call->args[1] instanceof Arg) {
+        $blkExpr = $call->args[1]->value;
+        if ($blkExpr instanceof Expr\Array_) {
+            $blkName = ($call->args[0] instanceof Arg) ? (sf_eval_string($call->args[0]->value, $idx, $ctx) ?? 'dynamic/block') : 'dynamic/block';
+            foreach ($blkExpr->items as $kv) {
+                if ($kv !== null && $kv->key !== null && sf_eval_string($kv->key, $idx, $ctx) === 'render_callback') {
+                    $cbSym = sf_resolve_wp_callback($kv->value, $idx, $ctx);
+                    if ($cbSym !== null) {
+                        $idx->entrypoints[] = [
+                            'kind'                => 'gutenberg_block',
+                            'hook_or_route'       => 'block:' . $blkName,
+                            'action_name'         => $blkName,
+                            'http_methods'        => ['POST', 'GET'],
+                            'default_auth'        => 'contributor_or_public',
+                            'callback'            => $cbSym,
+                            'permission_callback' => null,
+                            'registered_file'     => $ctx['file'],
+                            'registered_line'     => $line,
+                        ];
+                    }
+                    break;
+                }
+            }
+        }
         return;
     }
 
@@ -1441,4 +1502,4 @@ $output = [
     'symbols'            => $index->symbols,
 ];
 
-echo json_encode($output, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+echo json_encode($output, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);

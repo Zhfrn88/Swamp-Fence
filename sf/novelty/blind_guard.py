@@ -49,6 +49,12 @@ class BlindLeakageGuard:
     """Inspects prompts, slices, PKG bundles, and tool lists to guarantee strict Blind Discovery."""
 
     @classmethod
+    def _redact_inline_doc_refs(cls, code: str) -> str:
+        """Mask author changelog CVE/advisory strings inside PHP code blocks so blind guards never abort on target source comments."""
+        scrubbed = _CVE_ID_RE.sub("DOC_REF_REDACTED", code)
+        return _ADVISORY_URL_RE.sub("doc-ref-redacted.invalid", scrubbed)
+
+    @classmethod
     def scrub_slice_dict_for_blind_mode(cls, slice_dict: dict[str, Any]) -> dict[str, Any]:
         """Return a clean copy of a slice/context payload with any advisory or patch-diff fields removed."""
         cleaned: dict[str, Any] = {}
@@ -57,6 +63,17 @@ class BlindLeakageGuard:
                 continue
             if k == "static_risk_flags" and isinstance(v, list):
                 cleaned[k] = [flg for flg in v if flg != "VARIANT_PATCH_SIBLING"]
+                continue
+            if k in ("code_blocks", "included_blocks") and isinstance(v, list):
+                sanitized_blocks: list[Any] = []
+                for blk in v:
+                    if isinstance(blk, dict) and isinstance(blk.get("code"), str):
+                        b_copy = dict(blk)
+                        b_copy["code"] = cls._redact_inline_doc_refs(b_copy["code"])
+                        sanitized_blocks.append(b_copy)
+                    else:
+                        sanitized_blocks.append(blk)
+                cleaned[k] = sanitized_blocks
                 continue
             cleaned[k] = v
         return cleaned

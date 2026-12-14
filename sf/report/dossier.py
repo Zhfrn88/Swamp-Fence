@@ -65,6 +65,10 @@ def compute_report_blockers(hypothesis: dict[str, Any]) -> list[str]:
     oracle = hypothesis.get("oracle") or {}
     if not oracle.get("passed"):
         blockers.append("Oracle deterministik belum menghasilkan verdict PASS.")
+    oracle_detail = oracle.get("detail") or {}
+    p_integrity = oracle_detail.get("plugin_integrity") or {}
+    if p_integrity and p_integrity.get("plugin_unmodified_verified") is False:
+        blockers.append("Integritas kode vanilla plugin gagal (plugin_unmodified_verified=False).")
     if int(oracle.get("replay_count") or 0) < 2 or not oracle.get("replay_consistent"):
         blockers.append("Replay verifikasi kurang dari 2x atau tidak konsisten.")
 
@@ -222,8 +226,8 @@ class WordfenceDossierGenerator:
                 "## 2. Local Docker Lab Verification Proof (127.0.0.1 Isolated)",
                 "",
                 f"- **Oracle Verdict:** `{oracle.get('verdict')}` (`passed={oracle.get('passed')}`)",
-                f"- **Unmodified Vanilla Plugin Code Verified:** `{bool(p_integrity.get('plugin_unmodified_verified', True))}` "
-                f"(Tree SHA-256: `{p_integrity.get('plugin_tree_sha256') or 'verified_in_manifest'}`)",
+                f"- **Unmodified Vanilla Plugin Code Verified:** `{p_integrity.get('plugin_unmodified_verified') if p_integrity else 'NOT_RECORDED'}` "
+                f"(Tree SHA-256: `{p_integrity.get('plugin_tree_sha256') or 'not_recorded'}`)",
                 f"- **Reproducibility:** `{oracle.get('replay_count', 0)}` independent clean-reset replays (`replay_consistent={oracle.get('replay_consistent')}`)",
                 f"- **Deterministic Signals Observed:** `{', '.join(oracle_detail.get('signals') or []) or 'none'}`",
                 f"- **Evidence Manifest SHA-256:** `{oracle.get('manifest_sha256') or 'N/A'}`",

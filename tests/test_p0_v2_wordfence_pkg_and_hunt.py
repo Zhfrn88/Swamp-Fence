@@ -689,6 +689,363 @@ class WordfenceExclusiveV2Tests(unittest.TestCase):
             self.assertIn("Unmodified Vanilla Plugin Code Verified:** `True` (Tree SHA-256:", dossier_text)
             self.assertIn("custom_table_mutated:wp_tm_acls", dossier_text)
 
+    def test_bugfix_regressions_reruns_skeptic_pause_think_json_and_blind_comments(self) -> None:
+        from sf.orchestrator.config import TokenBudgetPolicy
+        from sf.orchestrator.discovery import OMPModel, select_default_role_models
+        from sf.orchestrator.omp_bridge import extract_first_json_object
+        from sf.orchestrator.prompts import normalize_verification_spec_dict
+        from sf.report.dossier import WordfenceDossierGenerator
+        from sf.store.ledger import EngagementStore, STATUS_DUPLICATE_SKIPPED
+        from sf.wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
+
+        # 1. `<think>` + DeepSeek/MiMo extra JSON snippet before final `"decision"` MUST extract final decision cleanly
+        raw_think = (
+            "<think>Maybe try {\"foo\": 1} first? Wait no, code checks manage_options.</think>\n"
+            "```json\n{\"decision\": \"DISMISS_SAFE\", \"reason\": \"guarded\"}\n```"
+        )
+        self.assertEqual(extract_first_json_object(raw_think), {"decision": "DISMISS_SAFE", "reason": "guarded"})
+
+        # 2. Gateway prefix `'opusgate/'` MUST NOT beat non-flash stronger models by falsely matching 'opus'
+        ranked = select_default_role_models(
+            [
+                OMPModel(provider="opusgate", selector="opusgate/deepseek-v4.1-flash-free", name="DS Flash", context_window=1_000_000),
+                OMPModel(provider="aihubmix", selector="aihubmix/xiaomi-mimo-v2.6-pro-free", name="MiMo Pro", context_window=1_000_000),
+            ]
+        )
+        self.assertEqual(ranked["analyst"], "aihubmix/xiaomi-mimo-v2.6-pro-free")
+        self.assertEqual(ranked["skeptic"], "opusgate/deepseek-v4.1-flash-free")
+
+        # 3. Sub-assertion auto-healing for Flash models (SQLi canary & XSS canary & IDOR default markers)
+        sql_spec = normalize_verification_spec_dict(
+            {
+                "actor": "unauthenticated",
+                "probe_request": {"method": "GET", "path": "/wp-json/p/v1/q", "query": {"sort": "1'SF_SQL_CANARY"}},
+                "assertions": {},
+            },
+            hypothesis_id="H-SQL-1",
+            plugin_slug="demo",
+            violated_invariant="sql_structure_anomaly",
+        )
+        self.assertEqual(sql_spec.assertions["canary_tokens"], ["1'SF_SQL_CANARY"])
+
+        idor_spec = normalize_verification_spec_dict(
+            {
+                "actor": "subscriber",
+                "probe_request": {"method": "GET", "path": "/wp-json/p/v1/post/4"},
+                "assertions": {},
+            },
+            hypothesis_id="H-IDOR-1",
+            plugin_slug="demo",
+            violated_invariant="unauthorized_data_exposure",
+        )
+        self.assertTrue(len(idor_spec.assertions["forbidden_data_markers"]) >= 1)
+
+        # 4. Inline CVE comments in target PHP source code MUST be redacted in Blind Mode rather than crashing!
+        sl_with_cve_comment = CompactSlice(
+            slice_id="SL-001-aabbccdd",
+            plugin_slug="target-plugin",
+            track="auth_priv_esc",
+            severity_tier="CRITICAL",
+            priority_score=95.0,
+            entrypoint={"kind": "rest_route", "hook_or_route": "/wp-json/t/v1/act", "action_name": "act"},
+            call_chain=["Ctrl::act"],
+            reachable_sinks=[{"track": "auth_priv_esc", "sink": "update_option"}],
+            reachable_sources=[{"kind": "rest_request", "source": "get_params"}],
+            effective_guards={"has_strong_capability": False, "has_enforced_nonce": False},
+            static_risk_flags=["UNAUTH_ENTRYPOINT"],
+            code_blocks=[
+                {
+                    "symbol": "Ctrl::act",
+                    "role": "entrypoint",
+                    "file": "ctrl.php",
+                    "start_line": 1,
+                    "end_line": 3,
+                    "code": "1 | // Fix CVE-2023-12345 partial attempt\n2 | update_option($_POST['k'], $_POST['v']);",
+                }
+            ],
+            total_code_lines=2,
+        )
+        scrubbed = BlindLeakageGuard.scrub_slice_dict_for_blind_mode(sl_with_cve_comment.to_dict())
+        BlindLeakageGuard.assert_blind_payload(scrubbed, allowed_tools=[])
+        self.assertIn("DOC_REF_REDACTED", scrubbed["code_blocks"][0]["code"])
+
+        # 5. Multi-run on same plugin NEVER collides on hyp_id & `@skeptic` fatal_gateway_error pauses cleanly (not SKEPTIC_REJECTED!)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lab").mkdir()
+            lab_cfg = LabConfig(repo_root=root)
+            lab_cfg.runtime_dir.mkdir(parents=True, exist_ok=True)
+            lab_cfg.actors_file.write_text(
+                json.dumps(
+                    {
+                        "fixtures": {"canary_option": "sf_canary_option"},
+                        "actors": {
+                            r: {"id": idx, "login": f"u_{idx}", "password": "pw", "role": r}
+                            for idx, r in enumerate(("unauthenticated", "subscriber", "contributor", "author", "editor", "administrator"))
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sf_cfg = SwampFenceConfig(
+                roles={
+                    "orchestrator": "gwA/model-orch",
+                    "analyst": "gwA/model-analyst",
+                    "skeptic": "gwB/model-skeptic",
+                    "verifier": "gwA/model-fast",
+                    "collector": "gwA/model-fast",
+                },
+                require_independent_skeptic=True,
+                budget=TokenBudgetPolicy(max_slices_per_plugin=5, max_tokens_per_run=50_000, max_llm_calls_per_run=10),
+            )
+
+            class _GatewayDownOnSkepticTransport:
+                def __init__(self, fail_skeptic: bool, *, tag: str = "t1") -> None:
+                    self.fail_skeptic = fail_skeptic
+                    self._tag = tag
+                    self._seq = 0
+
+                def ask_structured(self, *, role: str, model: str, system_prompt: str, user_prompt: str, use_cache: bool = True) -> LLMResponse:
+                    self._seq += 1
+                    if role == "skeptic" and self.fail_skeptic:
+                        return LLMResponse(
+                            call_id=f"c_{self._tag}_sk_err_{self._seq}",
+                            role=role,
+                            model=model,
+                            gateway=model.split("/")[0],
+                            parsed_json=None,
+                            raw_text="[OMP_ERROR] rate limited 429",
+                            prompt_sha256="a" * 64,
+                            response_sha256="b" * 64,
+                            input_tokens=100,
+                            output_tokens=0,
+                            total_tokens=100,
+                            latency_ms=5,
+                            cached=False,
+                            error="[OMP_ERROR] 429",
+                            fatal_gateway_error=True,
+                        )
+                    parsed = (
+                        {
+                            "decision": "PROPOSE_HYPOTHESIS",
+                            "title": "Test Flaw",
+                            "severity_tier": "CRITICAL",
+                            "violated_invariant": "unauthorized_state_mutation",
+                            "root_cause_summary": "Missing auth check",
+                            "verification_spec": {
+                                "actor": "unauthenticated",
+                                "probe_request": {"method": "POST", "path": "/wp-json/t/v1/act"},
+                            },
+                        }
+                        if role.startswith("analyst")
+                        else {"decision": "APPROVE_FOR_ORACLE", "reasons": ["Verified"], "refined_verification_spec": None}
+                    )
+                    raw = json.dumps(parsed)
+                    return LLMResponse(
+                        call_id=f"c_{self._tag}_{role}_{self._seq}",
+                        role=role,
+                        model=model,
+                        gateway=model.split("/")[0],
+                        parsed_json=parsed,
+                        raw_text=raw,
+                        prompt_sha256="c" * 64,
+                        response_sha256="d" * 64,
+                        input_tokens=200,
+                        output_tokens=80,
+                        total_tokens=280,
+                        latency_ms=5,
+                        cached=False,
+                    )
+
+            class _StubLab:
+                config = lab_cfg
+                def reset(self, *a: Any, **kw: Any) -> dict[str, Any]: return {"ok": True}
+                def capture_state(self) -> dict[str, Any]: return {"users": {}, "options": {"watched": {}, "digests": {}}, "posts": {}, "custom_tables": {}, "files": {"uploads": {}, "wp_content_exec": {}}}
+
+            report = SliceReport(
+                plugin_slug="target-plugin",
+                php_files_scanned=1,
+                php_files_parsed=1,
+                parse_error_count=0,
+                total_symbols=1,
+                total_entrypoints_found=1,
+                safe_pruned_count=0,
+                no_sink_or_input_pruned_count=0,
+                candidate_slice_count=1,
+                static_reduction_pct=0.0,
+                pruned_entrypoints=[],
+                slices=[sl_with_cve_comment],
+            )
+            sym_store = SymbolLookupStore({})
+            orch = SwampFenceOrchestrator(
+                lab_config=lab_cfg,
+                sf_config=sf_cfg,
+                transport=_GatewayDownOnSkepticTransport(fail_skeptic=True, tag="run1"),
+                lab_manager=_StubLab(),  # type: ignore[arg-type]
+            )
+            r1 = orch.run_target(
+                "target-plugin",
+                plugin_slug="target-plugin",
+                plugin_version="1.0.0",
+                verify_in_lab=False,
+                precomputed_slices=(report, sym_store),
+            )
+            self.assertEqual(r1.run_status, "GATEWAY_ERROR_PAUSED")
+            store = EngagementStore.for_project(root, "target-plugin")
+            self.assertEqual(store.list_hypotheses(run_id=r1.run_id, status="SKEPTIC_REJECTED"), [])
+
+            # Run a SECOND run into the EXACT SAME engagement DB (`--resume` OR fresh run) -> zero UNIQUE constraint error!
+            orch2 = SwampFenceOrchestrator(
+                lab_config=lab_cfg,
+                sf_config=sf_cfg,
+                transport=_GatewayDownOnSkepticTransport(fail_skeptic=False, tag="run2"),
+                lab_manager=_StubLab(),  # type: ignore[arg-type]
+            )
+            r2 = orch2.run_target(
+                "target-plugin",
+                plugin_slug="target-plugin",
+                plugin_version="1.0.0",
+                verify_in_lab=False,
+                precomputed_slices=(report, sym_store),
+                resume_run_id=r1.run_id,
+            )
+            self.assertEqual(r2.run_status, "COMPLETED")
+            r3 = orch2.run_target(
+                "target-plugin",
+                plugin_slug="target-plugin",
+                plugin_version="1.0.0",
+                verify_in_lab=False,
+                precomputed_slices=(report, sym_store),
+            )
+            self.assertEqual(r3.run_status, "COMPLETED")
+
+        # 6. Dossier MUST NOT claim Unmodified Vanilla Plugin Code Verified = True when p_integrity is empty
+        dossier_out = WordfenceDossierGenerator().render_markdown(
+            {
+                "hypothesis_id": "H-EMPTY",
+                "run_id": "run_1",
+                "plugin_slug": "demo",
+                "plugin_version": "1.0",
+                "status": "CONFIRMED_FINDING",
+                "violated_invariant": "unauthorized_state_mutation",
+                "oracle": {"passed": True, "replay_count": 2, "replay_consistent": True, "detail": {}},
+                "attribution": {"analyst_call_id": "c1", "analyst_model": "m1"},
+            }
+        )[0]
+        self.assertIn("NOT_RECORDED", dossier_out)
+        self.assertNotIn("Unmodified Vanilla Plugin Code Verified:** `True`", dossier_out)
+
+        # 7. Oracle snapshot timing: ensure_authenticated runs BEFORE before_state, and readback_request runs AFTER after_state!
+        timeline: list[str] = []
+
+        class _TimingLab:
+            config = LabConfig()
+            def reset(self, *a: Any, **kw: Any) -> dict[str, Any]:
+                timeline.append("reset")
+                return {"ok": True}
+            def capture_state(self) -> dict[str, Any]:
+                timeline.append("capture_state")
+                return {"users": {}, "options": {"watched": {}, "digests": {}}, "posts": {}, "custom_tables": {}, "files": {"uploads": {}, "wp_content_exec": {}}}
+
+        class _TimingClient:
+            def invalidate_sessions(self) -> None:
+                timeline.append("invalidate_sessions")
+            def ensure_authenticated(self, actor: str) -> None:
+                timeline.append(f"ensure_auth:{actor}")
+            def send_probe(self, *, actor: str, method: str, path: str, **kw: Any) -> HttpProbeResponse:
+                timeline.append(f"send_probe:{actor}:{path}")
+                return HttpProbeResponse(
+                    trace_id="sf_trace_t1" if kw.get("traced") else None,
+                    actor=actor,
+                    method=method,
+                    url=f"http://127.0.0.1:8088{path}",
+                    status_code=200,
+                    elapsed_ms=5,
+                    request_headers_redacted={},
+                    response_headers_redacted={"Content-Type": "text/html"},
+                    body_text="<html>safe</html>",
+                    body_sha256="0" * 64,
+                )
+
+        class _TimingTelemetry:
+            def read_trace(self, trace_id: str) -> RequestTrace:
+                return RequestTrace.from_dict({"trace_id": trace_id})
+
+        with tempfile.TemporaryDirectory() as ttmp:
+            t_oracle = DeterministicOracle(_TimingLab(), client=_TimingClient(), telemetry=_TimingTelemetry())  # type: ignore[arg-type]
+            t_spec = VerificationSpec(
+                hypothesis_id="H-TIMING",
+                plugin_slug="demo",
+                invariant_class="unescaped_output_reflection",
+                actor="subscriber",
+                probe_request={"method": "POST", "path": "/wp-admin/admin-ajax.php"},
+                readback_request={"method": "GET", "path": "/wp-admin/", "actor": "administrator"},
+                assertions={"html_reflection_canary": "sf_canary_\"'><7f3a"},
+            )
+            t_oracle.verify(t_spec, evidence_root=Path(ttmp))
+
+        # Verify exact sequence in replay 1: reset -> invalidate_sessions -> ensure_auth -> capture_state (before) -> send_probe (subscriber) -> capture_state (after) -> send_probe (readback admin)!
+        r1_idx = timeline.index("ensure_auth:subscriber")
+        self.assertEqual(timeline[r1_idx : r1_idx + 5], [
+            "ensure_auth:subscriber",
+            "capture_state",
+            "send_probe:subscriber:/wp-admin/admin-ajax.php",
+            "capture_state",
+            "send_probe:administrator:/wp-admin/",
+        ])
+
+
+        # 8. `load_or_bootstrap(auto_discover=True)` fills blank roles even if `sf_config.json` already exists from `sf target`!
+        import sf.orchestrator.config as cfg_mod
+
+        with tempfile.TemporaryDirectory() as ctmp:
+            croot = Path(ctmp)
+            pre_cfg = SwampFenceConfig(active_project="my-plugin", active_target_source="my-plugin", roles={})
+            pre_cfg.save(croot)
+            orig_disc = cfg_mod.discover_omp_models
+            try:
+                cfg_mod.discover_omp_models = lambda *a, **kw: [  # type: ignore[assignment]
+                    OMPModel(provider="gwA", selector="gwA/deepseek-v4.1-flash-free", name="DS Flash", context_window=1_000_000),
+                    OMPModel(provider="gwB", selector="gwB/mimo-v2.6-pro-free", name="MiMo Pro", context_window=1_000_000),
+                ]
+                boot_cfg = SwampFenceConfig.load_or_bootstrap(croot, auto_discover=True)
+            finally:
+                cfg_mod.discover_omp_models = orig_disc  # type: ignore[assignment]
+            self.assertEqual(boot_cfg.active_project, "my-plugin")
+            self.assertEqual(boot_cfg.roles["analyst"], "gwB/mimo-v2.6-pro-free")
+            self.assertEqual(boot_cfg.roles["skeptic"], "gwA/deepseek-v4.1-flash-free")
+
+        # 9. Non-blocking campaign tolerance: broken candidate #1 yields RUN_ERROR while candidate #2 still runs!
+        with tempfile.TemporaryDirectory() as mtmp:
+            mroot = Path(mtmp)
+            (mroot / "lab").mkdir()
+            mlab_cfg = LabConfig(repo_root=mroot)
+            good_p = _write_sample_wp_acl_plugin(mroot / "good-plugin", slug="good-plugin", version="1.0.0")
+            bad_p = mroot / "broken-non-wp"
+            bad_p.mkdir()
+            (bad_p / "readme.txt").write_text("not wp", encoding="utf-8")
+
+            m_cfg = SwampFenceConfig(
+                roles={
+                    "orchestrator": "gwA/ds",
+                    "analyst": "gwA/ds",
+                    "skeptic": "gwB/mimo",
+                    "verifier": "gwA/ds",
+                    "collector": "gwA/ds",
+                },
+                require_independent_skeptic=True,
+                budget=TokenBudgetPolicy(max_slices_per_plugin=1, max_tokens_per_run=50_000, max_llm_calls_per_run=10),
+            )
+            morch = SwampFenceOrchestrator(
+                lab_config=mlab_cfg,
+                sf_config=m_cfg,
+                transport=_CampaignLLMTransport(),
+            )
+            mcamp = morch.run_campaign(candidate_targets=[bad_p, good_p], max_plugins=2, verify_in_lab=False)
+            self.assertEqual(mcamp.plugins_audited, 2)
+            self.assertEqual(mcamp.plugin_runs[0]["outcome"], "RUN_ERROR")
+            self.assertEqual(mcamp.plugin_runs[1]["plugin_slug"], "good-plugin")
+
 
 if __name__ == "__main__":
     unittest.main()

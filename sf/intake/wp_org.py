@@ -321,10 +321,17 @@ class WordPressOrgClient:
         *,
         version: str | None = None,
         dest_dir: Path,
+        download_url: str | None = None,
     ) -> tuple[Path, str]:
         """Download an official plugin .zip from downloads.wordpress.org atomically and return (path, sha256)."""
         clean_slug = validate_plugin_slug(slug)
-        if version:
+        if download_url:
+            dl_url = download_url
+            ver_tag = version or "latest"
+            if not re.match(r"^[A-Za-z0-9._-]{1,40}$", ver_tag):
+                ver_tag = "latest"
+            filename = f"{clean_slug}.{ver_tag}.zip"
+        elif version:
             if not re.match(r"^[A-Za-z0-9._-]{1,40}$", version):
                 raise IntakeError(f"Format versi tidak valid: {version!r}")
             dl_url = f"https://downloads.wordpress.org/plugin/{clean_slug}.{version}.zip"

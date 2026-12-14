@@ -52,10 +52,10 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 class TokenBudgetPolicy:
     """Hard token, call, and slice caps preventing runaway costs during Wordfence bounty runs."""
 
-    max_tokens_per_run: int = 180_000
-    max_llm_calls_per_run: int = 40
-    max_slices_per_plugin: int = 15
-    min_slice_priority_score: float = 45.0
+    max_tokens_per_run: int = 400_000
+    max_llm_calls_per_run: int = 60
+    max_slices_per_plugin: int = 25
+    min_slice_priority_score: float = 25.0
     allow_one_hop_symbol_expansion: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -212,7 +212,18 @@ class SwampFenceConfig:
         cfg_file = cls.default_config_path(repo_root)
         if cfg_file.is_file():
             raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-            return cls.from_dict(raw)
+            cfg = cls.from_dict(raw)
+            needs_bootstrap = not cfg.roles.get("analyst") or not cfg.roles.get("orchestrator")
+            if not (auto_discover and needs_bootstrap):
+                return cfg
+            models = discover_omp_models()
+            selected = select_default_role_models(models)
+            for role_key in ROLES:
+                if not cfg.roles.get(role_key):
+                    cfg.roles[role_key] = selected[role_key]
+            cfg.enforce_independent_skeptic(models)
+            cfg.save(repo_root)
+            return cfg
 
         if not auto_discover:
             return cls(roles={r: "" for r in ROLES})

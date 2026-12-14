@@ -247,27 +247,29 @@ class WordPressPhpAdapter:
                             {"kind": "gutenberg_block", "hook": f"block:{blk_name}", "cb": cb_name, "file": rel_file, "line": ln_no, "perm": ""}
                         )
 
-                # 4. `register_rest_route` (balanced parens handling nested arrays)
+                # 4. `register_rest_route` (balanced parens handling nested single or multi-method endpoint arrays)
+                cb_pattern = re.compile(
+                    r"['\"]callback['\"]\s*=>\s*(?:(?:array\s*\(|\[)\s*[^,]+,\s*['\"]([A-Za-z0-9_]+)['\"]\s*(?:\)|\])|['\"]([A-Za-z0-9_\\:]+)['\"])"
+                )
+                perm_pattern = re.compile(
+                    r"['\"]permission_callback['\"]\s*=>\s*(?:(?:array\s*\(|\[)\s*[^,]+,\s*['\"]([A-Za-z0-9_]+)['\"]\s*(?:\)|\])|['\"]([A-Za-z0-9_\\:]+)['\"])"
+                )
                 for ln_no, args_str in _extract_balanced_call_args(clean_text, re.compile(r"\bregister_rest_route\s*\(")):
                     head_m = re.match(r"\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*,(.*)", args_str, flags=re.DOTALL)
                     if not head_m:
                         continue
                     ns_part, route_part, body_part = head_m.group(1), head_m.group(2), head_m.group(3)
-                    cb_m = re.search(
-                        r"['\"]callback['\"]\s*=>\s*(?:(?:array\s*\(|\[)\s*[^,]+,\s*['\"]([A-Za-z0-9_]+)['\"]\s*(?:\)|\])|['\"]([A-Za-z0-9_\\:]+)['\"])",
-                        body_part,
-                    )
-                    perm_m = re.search(
-                        r"['\"]permission_callback['\"]\s*=>\s*(?:(?:array\s*\(|\[)\s*[^,]+,\s*['\"]([A-Za-z0-9_]+)['\"]\s*(?:\)|\])|['\"]([A-Za-z0-9_\\:]+)['\"])",
-                        body_part,
-                    )
-                    if cb_m:
+                    full_rt = f"/wp-json/{ns_part.strip('/')}/{route_part.lstrip('/')}"
+                    cb_matches = list(cb_pattern.finditer(body_part))
+                    perm_matches = list(perm_pattern.finditer(body_part))
+                    for m_idx, cb_m in enumerate(cb_matches):
                         cb_name = (cb_m.group(1) or cb_m.group(2) or "").split("::")[-1]
+                        perm_m = perm_matches[m_idx] if m_idx < len(perm_matches) else (perm_matches[-1] if perm_matches else None)
                         perm_name = ((perm_m.group(1) or perm_m.group(2) or "").split("::")[-1]) if perm_m else ""
-                        full_rt = f"/wp-json/{ns_part.strip('/')}/{route_part.lstrip('/')}"
-                        hook_bindings.append(
-                            {"kind": "rest", "hook": full_rt, "cb": cb_name, "file": rel_file, "line": ln_no, "perm": perm_name}
-                        )
+                        if cb_name:
+                            hook_bindings.append(
+                                {"kind": "rest", "hook": full_rt, "cb": cb_name, "file": rel_file, "line": ln_no, "perm": perm_name}
+                            )
 
                 current_ns = ""
                 current_class: str | None = None
@@ -589,6 +591,15 @@ class WordPressPhpAdapter:
                 ]
                 total_lines = sum(len(str(b["code"]).splitlines()) for b in code_blocks)
 
+                raw_route = sym.entrypoint_route or sym.symbol_id
+                action_clean = raw_route
+                for pfx in ("wp_ajax_nopriv_", "wp_ajax_", "admin_post_nopriv_", "admin_post_", "wc_ajax_"):
+                    if raw_route.startswith(pfx):
+                        action_clean = raw_route[len(pfx) :]
+                        break
+                if raw_route.startswith("[") and raw_route.endswith("]"):
+                    action_clean = raw_route[1:-1]
+
                 digest = hashlib.sha256(f"{plugin_slug}|{sym_id}|{inv.invariant_id}".encode()).hexdigest()[:8]
                 out_slices.append(
                     CompactSlice(
@@ -599,8 +610,8 @@ class WordPressPhpAdapter:
                         priority_score=score,
                         entrypoint={
                             "kind": ep_kind,
-                            "hook_or_route": sym.entrypoint_route or sym.symbol_id,
-                            "action_name": sym.entrypoint_route or sym.symbol_id,
+                            "hook_or_route": raw_route,
+                            "action_name": action_clean,
                             "http_methods": ["GET", "POST"],
                             "default_auth": sym.default_auth,
                             "callback": sym.symbol_id,

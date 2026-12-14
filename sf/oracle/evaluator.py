@@ -359,7 +359,9 @@ class DeterministicOracle:
         plugin_integrity_proof: dict[str, Any] = {}
 
         # Pre-flight Zero-Modification Proof: verify target plugin code is 100% untouched before running probes
-        if hasattr(self.lab, "assert_plugin_unmodified"):
+        if isinstance(self.lab, DockerLabManager):
+            plugin_integrity_proof = self.lab.assert_plugin_unmodified(spec.plugin_slug)
+        elif hasattr(self.lab, "assert_plugin_unmodified"):
             integrity_file = self.lab.config.runtime_dir / f"plugin_integrity_{spec.plugin_slug}.json"
             if integrity_file.is_file():
                 plugin_integrity_proof = self.lab.assert_plugin_unmodified(spec.plugin_slug)
@@ -384,8 +386,11 @@ class DeterministicOracle:
             ):
                 self.lab.reset(spec.snapshot_name)
                 self.client.invalidate_sessions()
-                ctrl_before = self.lab.capture_state()
                 ctrl_actor = str(spec.counterfactual_control.get("actor") or spec.actor)
+                if hasattr(self.client, "ensure_authenticated"):
+                    # Authenticate before taking ctrl_before snapshot so wp_login side effects do not pollute StateDiff
+                    self.client.ensure_authenticated(ctrl_actor)
+                ctrl_before = self.lab.capture_state()
                 ctrl_resp = self._dispatch_request_dict(
                     ctrl_actor,
                     dict(spec.counterfactual_control["request"]),
@@ -394,7 +399,7 @@ class DeterministicOracle:
                 ctrl_after = self.lab.capture_state()
                 ctrl_diff = compute_state_diff(ctrl_before, ctrl_after)
                 expect_blocked = bool(spec.counterfactual_control.get("expect_blocked", True))
-                if expect_blocked and ctrl_diff.has_db_mutation:
+                if expect_blocked and ctrl_diff.has_any_mutation:
                     counterfactual_blocked_ok = False
                 ctrl_sha = _atomic_write_json(
                     hyp_dir / "counterfactual_control.json",
@@ -422,6 +427,9 @@ class DeterministicOracle:
                 # Clean reset immediately before the primary probe cycle
                 self.lab.reset(spec.snapshot_name)
                 self.client.invalidate_sessions()
+                if hasattr(self.client, "ensure_authenticated"):
+                    # Log in test actor BEFORE before_state so wp_login hooks never register as probe mutations
+                    self.client.ensure_authenticated(spec.actor)
                 before_state = self.lab.capture_state()
 
                 harvested_nonce: str | None = None
@@ -442,13 +450,14 @@ class DeterministicOracle:
                 assert probe_resp.trace_id is not None
                 probe_trace = self.telemetry.read_trace(probe_resp.trace_id)
 
+                # Capture after_state BEFORE any readback_request so admin/observer page loads cannot taint StateDiff
+                after_state = self.lab.capture_state()
+                diff = compute_state_diff(before_state, after_state)
+
                 readback_resp: HttpProbeResponse | None = None
                 if spec.readback_request:
                     rb_actor = str(spec.readback_request.get("actor") or "administrator")
                     readback_resp = self._dispatch_request_dict(rb_actor, spec.readback_request, traced=False)
-
-                after_state = self.lab.capture_state()
-                diff = compute_state_diff(before_state, after_state)
 
                 violated, sig, signals = self.evaluate_single_cycle(
                     spec,
@@ -483,7 +492,9 @@ class DeterministicOracle:
             # Always restore lab back to clean snapshot & re-verify 0 bytes of plugin source changed!
             self.lab.reset(spec.snapshot_name)
             self.client.invalidate_sessions()
-            if hasattr(self.lab, "assert_plugin_unmodified"):
+            if isinstance(self.lab, DockerLabManager):
+                plugin_integrity_proof = self.lab.assert_plugin_unmodified(spec.plugin_slug)
+            elif hasattr(self.lab, "assert_plugin_unmodified"):
                 integrity_file = self.lab.config.runtime_dir / f"plugin_integrity_{spec.plugin_slug}.json"
                 if integrity_file.is_file():
                     plugin_integrity_proof = self.lab.assert_plugin_unmodified(spec.plugin_slug)
