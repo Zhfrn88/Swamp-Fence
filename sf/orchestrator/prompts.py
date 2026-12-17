@@ -65,6 +65,9 @@ STRICT BENIGN-MARKER LAB POLICY (MANDATORY):
   * `sql_structure_anomaly`: pass `"1'SF_SQL_CANARY"` in the unescaped SQL parameter, MUST set `"assertions": {"canary_tokens": ["1'SF_SQL_CANARY"]}`, and optionally provide `baseline_request` with `"1"`.
   * `arbitrary_file_operation`: upload/write ONLY `.txt` (`filename: "sf_marker.txt"`, `content_text: "SF_BENIGN_FILE_MARKER"`).
   * `unescaped_output_reflection`: use ONLY `sf_canary_"'><7f3a` and MUST set `"assertions": {"html_reflection_canary": "sf_canary_\"'><7f3a"}` (plus `readback_request` for stored XSS).
+- For `wp_ajax_*` / `wp_ajax_nopriv_*` entrypoints ALWAYS set `probe_request.path` to `/wp-admin/admin-ajax.php` and send the cleaned action (the hook minus its prefix) in `form.action` (or `query.action` for GET). For `admin_post_*` use `/wp-admin/admin-post.php` + `form.action`. Never put the raw `wp_ajax_...` hook name in `action`.
+- Populate EVERY input key referenced in `reachable_sources` (the `param` names from `$_POST[...]`, `$_GET[...]`, `$request->get_param(...)`) in `probe_request.form` / `query` / `json_body` with a benign value (e.g. `"sf_mutated_marker"` or a numeric ID when the slice casts to int), otherwise the handler returns early and the oracle sees no mutation.
+- Calibration: when `static_risk_flags` contains `UNAUTH_ENTRYPOINT`, `REST_PERMISSION_RETURN_TRUE`, `IS_ADMIN_TRAP`, `NONCE_WITHOUT_CAPABILITY`, `IGNORED_NONCE_RETURN`, `IGNORED_CAPABILITY_RETURN`, `AJAX_REFERER_DIE_DISABLED_IGNORED`, `POST_PREPARE_SQL_CONCAT`, `RAW_WPDB_QUERY`, or `ARBITRARY_OPTION_KEY`, choose `PROPOSE_HYPOTHESIS` unless the slice code shows a guard that demonstrably covers the sink.
 - Optional `counterfactual_control`: `{"actor": "unauthenticated", "request": {...}, "expect_blocked": true}` ONLY when contrasting a privileged peer path against an unauthenticated path to rule out public features. Otherwise leave `null`.
 
 OUTPUT FORMAT — Return ONLY ONE valid JSON object (no prose, no markdown outside JSON) matching ONE of these 3 actions:
@@ -185,6 +188,113 @@ def build_skeptic_user_prompt(
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
+_CVE_SCRUB_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+_ADV_URL_SCRUB_RE = re.compile(
+    r"(?:wordfence\.com/threat-intel|nvd\.nist\.gov/vuln|wpscan\.com/vulnerability|patchstack\.com/database)",
+    re.IGNORECASE,
+)
+
+
+def _scrub_diagnostic_strings(obj: Any) -> Any:
+    if isinstance(obj, str):
+        scrubbed = _CVE_SCRUB_RE.sub("DOC_REF_REDACTED", obj)
+        return _ADV_URL_SCRUB_RE.sub("doc-ref-redacted.invalid", scrubbed)
+    if isinstance(obj, dict):
+        return {k: _scrub_diagnostic_strings(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_diagnostic_strings(v) for v in obj]
+    return obj
+
+
+def build_spec_repair_user_prompt(
+    slice_obj: CompactSlice,
+    *,
+    prior_spec: dict[str, Any],
+    oracle_feedback: dict[str, Any],
+    lab_fixtures: dict[str, Any] | None = None,
+    expanded_helper: dict[str, Any] | None = None,
+    blind_mode: bool = True,
+) -> str:
+    """Feed failed deterministic-oracle diagnostics back to @analyst for ONE bounded spec repair."""
+    fixtures = {**DEFAULT_LAB_FIXTURES, **(lab_fixtures or {})}
+    slice_dict = slice_obj.to_dict()
+    if blind_mode:
+        slice_dict = BlindLeakageGuard.scrub_slice_dict_for_blind_mode(slice_dict)
+
+    feedback = _scrub_diagnostic_strings(
+        {
+            "verdict": oracle_feedback.get("verdict"),
+            "signals": list(oracle_feedback.get("signals") or []),
+            "diagnostics": oracle_feedback.get("diagnostics") or {},
+        }
+    )
+    payload: dict[str, Any] = {
+        "blind_discovery_mode": blind_mode,
+        "repair_round": True,
+        "allow_expansion": False,
+        "lab_fixtures": fixtures,
+        "slice": slice_dict,
+        "prior_verification_spec": prior_spec,
+        "oracle_feedback": feedback,
+        "repair_instruction": (
+            "The deterministic lab oracle accepted the request but produced no violation signal, "
+            "or the counterfactual control invalidated it. Inspect oracle_feedback.diagnostics "
+            "(HTTP status, body preview, route.ajax_* / route.rest_* flags, capability_checks, "
+            "nonce_checks, db_last_error, state_diff) and correct the verification_spec: "
+            "wrong path, wrong action key (must be the cleaned action name, not wp_ajax_*), "
+            "wrong HTTP method or parameter location, missing required fields, wrong actor, "
+            "missing nonce_harvest, wrong assertions, or a counterfactual_control that also "
+            "mutates the same entity. Return ONE JSON object using the same schema: "
+            "PROPOSE_HYPOTHESIS with a corrected verification_spec, or DISMISS_SAFE if the "
+            "endpoint truly cannot violate the claimed invariant. Do not repeat the prior spec unchanged."
+        ),
+    }
+    if expanded_helper is not None:
+        payload["expanded_helper_symbol"] = expanded_helper
+    if blind_mode:
+        BlindLeakageGuard.assert_blind_payload(payload, allowed_tools=[])
+        BlindLeakageGuard.assert_blind_payload(ANALYST_SYSTEM_PROMPT, allowed_tools=[])
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def build_schema_repair_user_prompt(
+    slice_obj: CompactSlice,
+    *,
+    error_message: str,
+    lab_fixtures: dict[str, Any] | None = None,
+    expanded_helper: dict[str, Any] | None = None,
+    blind_mode: bool = True,
+) -> str:
+    """Ask @analyst once to fix only the JSON schema/enum violation from its previous response."""
+    fixtures = {**DEFAULT_LAB_FIXTURES, **(lab_fixtures or {})}
+    slice_dict = slice_obj.to_dict()
+    if blind_mode:
+        slice_dict = BlindLeakageGuard.scrub_slice_dict_for_blind_mode(slice_dict)
+
+    payload: dict[str, Any] = {
+        "blind_discovery_mode": blind_mode,
+        "schema_repair": True,
+        "allow_expansion": False,
+        "lab_fixtures": fixtures,
+        "slice": slice_dict,
+        "schema_error": _scrub_diagnostic_strings(str(error_message))[:600],
+        "repair_instruction": (
+            "Your previous response did not validate against the required JSON schema "
+            "(see schema_error). Re-read the slice and the WordPress/Wordfence rules, then "
+            "return ONLY ONE valid JSON object in the required OUTPUT FORMAT: either "
+            "PROPOSE_HYPOTHESIS with a fully valid verification_spec (exact enum values, "
+            "probe_request.path, benign markers, actor, invariant class) or DISMISS_SAFE. "
+            "Do not repeat the invalid structure."
+        ),
+    }
+    if expanded_helper is not None:
+        payload["expanded_helper_symbol"] = expanded_helper
+    if blind_mode:
+        BlindLeakageGuard.assert_blind_payload(payload, allowed_tools=[])
+        BlindLeakageGuard.assert_blind_payload(ANALYST_SYSTEM_PROMPT, allowed_tools=[])
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
 def _assert_benign_probe_payload(spec_dict: dict[str, Any]) -> None:
     """Deterministic safety firewall blocking any non-benign payload strings or executable upload extensions."""
     serialized = json.dumps(spec_dict, ensure_ascii=False)
@@ -217,12 +327,122 @@ def _assert_benign_probe_payload(spec_dict: dict[str, Any]) -> None:
                         )
 
 
+_AJAX_ENTRYPOINT_PATHS: dict[str, str] = {
+    "wp_ajax": "/wp-admin/admin-ajax.php",
+    "wp_ajax_nopriv": "/wp-admin/admin-ajax.php",
+    "admin_post": "/wp-admin/admin-post.php",
+    "admin_post_nopriv": "/wp-admin/admin-post.php",
+}
+
+_ACTION_PREFIXES: tuple[str, ...] = (
+    "wp_ajax_nopriv_",
+    "wp_ajax_",
+    "admin_post_nopriv_",
+    "admin_post_",
+    "wc_ajax_",
+    "woocommerce_api_",
+)
+
+_ACTOR_ALIASES: dict[str, str] = {
+    "guest": "unauthenticated",
+    "anon": "unauthenticated",
+    "anonymous": "unauthenticated",
+    "public": "unauthenticated",
+    "visitor": "unauthenticated",
+    "none": "unauthenticated",
+    "logged_in": "subscriber",
+    "logged-in": "subscriber",
+    "authenticated": "subscriber",
+    "user": "subscriber",
+    "sub": "subscriber",
+}
+
+_REST_REGEX_GROUP_RE = re.compile(r"\(\?P<[^>]+>[^)]*\)|\([^)]*\)")
+
+
+def _normalize_actor(raw_actor: Any, *, invariant_class: str) -> str:
+    actor = str(raw_actor or "unauthenticated").strip().lower()
+    if not actor:
+        return "unauthenticated"
+    if actor in ("admin", "administrator") and invariant_class != "csrf_state_mutation":
+        # Missing-authorization bugs are demonstrated with the weakest actor, never the privileged peer.
+        return "subscriber"
+    return _ACTOR_ALIASES.get(actor, actor)
+
+
+def _align_request_to_entrypoint(
+    req: dict[str, Any],
+    entrypoint: dict[str, Any] | None,
+    *,
+    force_route: bool,
+) -> None:
+    """Deterministically wire an AJAX/admin-post request to the exact handler registered by the target plugin."""
+    if not isinstance(entrypoint, dict):
+        return
+
+    ep_kind = str(entrypoint.get("kind") or "").strip().lower()
+    hook = str(entrypoint.get("hook_or_route") or "").strip()
+    action_name = str(entrypoint.get("action_name") or "").strip()
+
+    canonical_path = _AJAX_ENTRYPOINT_PATHS.get(ep_kind)
+    if canonical_path:
+        if not action_name or action_name == hook:
+            for pfx in _ACTION_PREFIXES:
+                if hook.startswith(pfx):
+                    action_name = hook[len(pfx):]
+                    break
+        current_path = str(req.get("path") or "").strip()
+        looks_like_ajax = current_path in (
+            "",
+            "/",
+            canonical_path,
+            "/wp-admin/admin-ajax.php",
+            "/wp-admin/admin-post.php",
+            "admin-ajax.php",
+            "admin-post.php",
+        )
+        if not (force_route or looks_like_ajax):
+            return
+        req["path"] = canonical_path
+
+        if action_name and action_name != "<dynamic>":
+            method = str(req.get("method") or "POST").upper()
+            form_blk = dict(req["form"]) if isinstance(req.get("form"), dict) else None
+            query_blk = dict(req["query"]) if isinstance(req.get("query"), dict) else None
+            if form_blk is not None:
+                req["form"] = form_blk
+            if query_blk is not None:
+                req["query"] = query_blk
+
+            # Drop stale hook-prefixed or mismatched action values before injecting the real one.
+            for blk in (form_blk, query_blk):
+                if isinstance(blk, dict) and "action" in blk:
+                    if str(blk.get("action") or "").strip() != action_name:
+                        blk.pop("action", None)
+
+            if method == "POST" or (form_blk is not None and len(form_blk) > 0):
+                form_dict = dict(form_blk or {})
+                form_dict["action"] = action_name
+                req["form"] = form_dict
+            else:
+                query_dict = dict(query_blk or {})
+                query_dict["action"] = action_name
+                req["query"] = query_dict
+        return
+
+    if ep_kind == "rest_route" and hook.startswith("/wp-json/"):
+        current_path = str(req.get("path") or "").strip()
+        if current_path in ("", "/"):
+            req["path"] = _REST_REGEX_GROUP_RE.sub("1", hook)
+
+
 def normalize_verification_spec_dict(
     raw_spec: dict[str, Any],
     *,
     hypothesis_id: str,
     plugin_slug: str,
     violated_invariant: str,
+    entrypoint: dict[str, Any] | None = None,
 ) -> VerificationSpec:
     """Normalize common WordPress routing paths, enforce benign-marker policy, and return a validated VerificationSpec."""
     if not isinstance(raw_spec, dict):
@@ -247,21 +467,28 @@ def normalize_verification_spec_dict(
     if not raw_path:
         raise SpecValidationError("probe_request.path kosong.")
     probe_copy["path"] = raw_path
+    _align_request_to_entrypoint(probe_copy, entrypoint, force_route=True)
 
     cf_raw = raw_spec.get("counterfactual_control")
     cf_norm: dict[str, Any] | None = None
     if isinstance(cf_raw, dict):
         cf_norm = dict(cf_raw)
         if cf_norm.get("actor") is not None:
-            cf_act = str(cf_norm["actor"]).strip().lower()
-            if cf_act in ("guest", "anon", "anonymous", "public", "visitor"):
-                cf_act = "unauthenticated"
-            cf_norm["actor"] = cf_act
+            cf_norm["actor"] = _normalize_actor(cf_norm["actor"], invariant_class=violated_invariant)
         if isinstance(cf_norm.get("request"), dict):
             cf_req = dict(cf_norm["request"])
             if cf_req.get("path"):
                 cf_req["path"] = _norm_path(str(cf_req["path"]))
+            _align_request_to_entrypoint(cf_req, entrypoint, force_route=False)
             cf_norm["request"] = cf_req
+
+    for _req_key in ("baseline_request", "readback_request"):
+        if isinstance(raw_spec.get(_req_key), dict):
+            req_copy = dict(raw_spec[_req_key])
+            if req_copy.get("path"):
+                req_copy["path"] = _norm_path(str(req_copy["path"]))
+            _align_request_to_entrypoint(req_copy, entrypoint, force_route=False)
+            raw_spec = {**raw_spec, _req_key: req_copy}
 
     assertions_dict = dict(raw_spec.get("assertions") or {})
     probe_serialized = json.dumps(probe_copy, ensure_ascii=False)
@@ -301,7 +528,7 @@ def normalize_verification_spec_dict(
         "hypothesis_id": hypothesis_id,
         "plugin_slug": plugin_slug,
         "invariant_class": violated_invariant,
-        "actor": str(raw_spec.get("actor") or "unauthenticated").strip().lower(),
+        "actor": _normalize_actor(raw_spec.get("actor"), invariant_class=violated_invariant),
         "probe_request": probe_copy,
         "baseline_request": raw_spec.get("baseline_request") if isinstance(raw_spec.get("baseline_request"), dict) else None,
         "readback_request": raw_spec.get("readback_request") if isinstance(raw_spec.get("readback_request"), dict) else None,
@@ -350,13 +577,28 @@ def parse_analyst_decision(
         if not allow_expansion:
             raise SpecValidationError("@analyst meminta EXPAND_SYMBOL padahal kuota ekspansi sudah habis.")
         sym = str(parsed_json.get("symbol") or "").strip()
-        if not sym or sym not in slice_obj.expandable_callees:
+        candidates = list(slice_obj.expandable_callees)
+        matched_sym: str | None = None
+        if sym in candidates:
+            matched_sym = sym
+        elif sym:
+            low = sym.lower().lstrip("\\")
+            low_method = low.split("::")[-1].split("\\")[-1]
+            fuzzy = [
+                c for c in candidates
+                if c.lower().lstrip("\\") == low
+                or c.lower().endswith("::" + low)
+                or c.lower().lstrip("\\").split("::")[-1] == low_method
+            ]
+            if len(fuzzy) == 1:
+                matched_sym = fuzzy[0]
+        if not matched_sym:
             raise SpecValidationError(
                 f"Symbol ekspansi {sym!r} tidak ada dalam daftar expandable_callees slice ini."
             )
         return AnalystDecision(
             decision="EXPAND_SYMBOL",
-            expand_symbol=sym,
+            expand_symbol=matched_sym,
             reason=str(parsed_json.get("reason") or ""),
         )
 
@@ -384,6 +626,7 @@ def parse_analyst_decision(
             hypothesis_id=hypothesis_id,
             plugin_slug=slice_obj.plugin_slug,
             violated_invariant=inv,
+            entrypoint=slice_obj.entrypoint,
         )
         vspec_dict = {
             "hypothesis_id": vspec_obj.hypothesis_id,
@@ -428,6 +671,7 @@ def parse_skeptic_decision(
     hypothesis_id: str,
     plugin_slug: str,
     violated_invariant: str,
+    entrypoint: dict[str, Any] | None = None,
 ) -> SkepticDecision:
     if not isinstance(parsed_json, dict):
         raise SpecValidationError("Respons @skeptic kosong atau bukan JSON object.")
@@ -452,6 +696,7 @@ def parse_skeptic_decision(
             hypothesis_id=hypothesis_id,
             plugin_slug=plugin_slug,
             violated_invariant=violated_invariant,
+            entrypoint=entrypoint,
         )
         vdict = {
             "hypothesis_id": vspec.hypothesis_id,

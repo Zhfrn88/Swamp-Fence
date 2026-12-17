@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from ..adapters.detector import WordPressEcosystemDetector
@@ -16,7 +18,11 @@ from ..intake.wp_org import WordPressOrgClient
 from ..invariants.engine import SecurityInvariantDiscoveryEngine
 from ..lab.config import LabConfig
 from ..lab.manager import DockerLabManager
-from ..novelty.assessor import PostFreezeNoveltyAssessor
+from ..novelty.assessor import (
+    INVARIANT_TO_CWES,
+    PostFreezeNoveltyAssessor,
+    advisory_matches_entrypoint,
+)
 from ..oracle.evaluator import DeterministicOracle, OracleResult, VerificationSpec
 from ..pkg.graph_store import PKGGraphStore
 from ..report.dossier import WordfenceDossierGenerator
@@ -35,6 +41,7 @@ from ..store.ledger import (
 )
 from ..wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
 from ..wp_slicer.runner import PhpAstRunner, SlicerExecutionError
+from .autospec import build_deterministic_fallback_spec
 from .config import SwampFenceConfig
 from .omp_bridge import LLMResponse, LLMTransport, OMPHeadlessBridge
 from .prompts import (
@@ -43,20 +50,14 @@ from .prompts import (
     SKEPTIC_SYSTEM_PROMPT,
     SpecValidationError,
     build_analyst_user_prompt,
+    build_schema_repair_user_prompt,
     build_skeptic_user_prompt,
+    build_spec_repair_user_prompt,
     parse_analyst_decision,
     parse_skeptic_decision,
 )
 
-_INVARIANT_TO_CWES: dict[str, set[int]] = {
-    "unauthorized_state_mutation": {284, 285, 862, 863, 269},
-    "authentication_bypass": {287, 288, 306},
-    "unauthorized_data_exposure": {200, 639, 862, 863},
-    "sql_structure_anomaly": {89},
-    "arbitrary_file_operation": {22, 73, 434, 98},
-    "csrf_state_mutation": {352},
-    "unescaped_output_reflection": {79},
-}
+_INVARIANT_TO_CWES: dict[str, set[int]] = INVARIANT_TO_CWES
 
 
 def _match_deterministic_duplicate(
@@ -64,23 +65,13 @@ def _match_deterministic_duplicate(
     violated_invariant: str,
     version_advisories: list[KnownAdvisory],
 ) -> list[dict[str, Any]]:
-    """Flag deterministic duplicate ONLY when an existing advisory affects this version, CWE family, and action/file."""
+    """Flag deterministic duplicate ONLY when an existing advisory affects this version, CWE family, and endpoint."""
     if not version_advisories:
         return []
 
-    target_cwes = _INVARIANT_TO_CWES.get(violated_invariant, set())
-    action_tok = str(slice_obj.entrypoint.get("action_name") or "").strip().lower()
-    reg_file = Path(str(slice_obj.entrypoint.get("registered_file") or "")).name.lower()
-
     matched: list[dict[str, Any]] = []
     for adv in version_advisories:
-        title_low = adv.title.lower()
-        cwe_match = (adv.cwe_id in target_cwes) if (adv.cwe_id and target_cwes) else False
-        component_mentioned = (
-            (len(action_tok) >= 4 and action_tok in title_low)
-            or (len(reg_file) >= 6 and reg_file in title_low)
-        )
-        if cwe_match and component_mentioned:
+        if advisory_matches_entrypoint(adv, slice_obj.entrypoint, violated_invariant):
             matched.append(
                 {
                     "advisory_id": adv.advisory_id,
@@ -505,10 +496,17 @@ class SwampFenceOrchestrator:
         tokens_spent = int(store.summary(run_id).get("budget_usage", {}).get("tokens_used") or 0)
         calls_spent = int(store.summary(run_id).get("budget_usage", {}).get("llm_calls_made") or 0)
         final_run_status = "COMPLETED"
+        plugin_started = time.monotonic()
 
         for idx_num, slice_obj in enumerate(eligible_slices, start=1):
             if slice_obj.slice_id in already_done:
                 continue
+
+            if budget.max_seconds_per_plugin > 0 and (
+                time.monotonic() - plugin_started >= budget.max_seconds_per_plugin
+            ):
+                final_run_status = "PLUGIN_TIME_BUDGET_REACHED"
+                break
 
             if tokens_spent >= budget.max_tokens_per_run or calls_spent >= budget.max_llm_calls_per_run:
                 final_run_status = "BUDGET_EXHAUSTED"
@@ -556,6 +554,8 @@ class SwampFenceOrchestrator:
                 store.mark_slice_processed(run_id, slice_obj.slice_id, "ANALYST_LLM_ERROR")
                 continue
 
+            schema_exc: SpecValidationError | None = None
+            decision_1: Any = None
             try:
                 decision_1 = parse_analyst_decision(
                     resp_1.parsed_json,
@@ -564,7 +564,11 @@ class SwampFenceOrchestrator:
                     allow_expansion=allow_exp,
                 )
             except SpecValidationError as exc:
-                call_rec = self._record_turn(
+                schema_exc = exc
+
+            schema_call_rec = None
+            if decision_1 is None and schema_exc is not None:
+                schema_call_rec = self._record_turn(
                     store,
                     run_id=run_id,
                     slice_id=slice_obj.slice_id,
@@ -572,27 +576,77 @@ class SwampFenceOrchestrator:
                     resp=resp_1,
                     decision="INVALID_SCHEMA",
                 )
-                store.create_hypothesis(
-                    hypothesis_id=hyp_id,
-                    run_id=run_id,
-                    slice_id=slice_obj.slice_id,
-                    plugin_slug=resolved_slug,
-                    plugin_version=resolved_ver,
-                    track=slice_obj.track,
-                    severity_tier=slice_obj.severity_tier,
-                    priority_score=slice_obj.priority_score,
-                    title=f"Invalid Analyst Spec ({slice_obj.entrypoint.get('hook_or_route')})",
-                    violated_invariant="unauthorized_state_mutation",
-                    root_cause_summary=str(exc),
-                    entrypoint=slice_obj.entrypoint,
-                    call_chain=slice_obj.call_chain,
-                    verification_spec=None,
-                    analyst_call_id=call_rec.call_id,
-                    analyst_model=analyst_model,
-                    initial_status=STATUS_SPEC_INVALID,
-                )
-                store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_SPEC_INVALID)
-                continue
+                if tokens_spent < budget.max_tokens_per_run and calls_spent < budget.max_llm_calls_per_run:
+                    schema_fix_prompt = build_schema_repair_user_prompt(
+                        slice_obj,
+                        error_message=str(schema_exc),
+                        lab_fixtures=lab_fixtures,
+                        blind_mode=blind_discovery_mode,
+                    )
+                    resp_schema = self.transport.ask_structured(
+                        role="analyst_schema_repair",
+                        model=analyst_model,
+                        system_prompt=ANALYST_SYSTEM_PROMPT,
+                        user_prompt=schema_fix_prompt,
+                        use_cache=use_llm_cache,
+                    )
+                    if not resp_schema.cached:
+                        tokens_spent += resp_schema.total_tokens
+                        calls_spent += 1
+                    if resp_schema.fatal_gateway_error:
+                        self._record_turn(
+                            store,
+                            run_id=run_id,
+                            slice_id=slice_obj.slice_id,
+                            hypothesis_id=None,
+                            resp=resp_schema,
+                            decision="LLM_ERROR",
+                        )
+                        final_run_status = "GATEWAY_ERROR_PAUSED"
+                        break
+                    if resp_schema.parsed_json is not None:
+                        try:
+                            decision_1 = parse_analyst_decision(
+                                resp_schema.parsed_json,
+                                hypothesis_id=hyp_id,
+                                slice_obj=slice_obj,
+                                allow_expansion=allow_exp,
+                            )
+                            resp_1 = resp_schema
+                            schema_exc = None
+                        except SpecValidationError as exc2:
+                            schema_exc = exc2
+                            self._record_turn(
+                                store,
+                                run_id=run_id,
+                                slice_id=slice_obj.slice_id,
+                                hypothesis_id=None,
+                                resp=resp_schema,
+                                decision="INVALID_SCHEMA",
+                            )
+                if decision_1 is None:
+                    assert schema_call_rec is not None
+                    store.create_hypothesis(
+                        hypothesis_id=hyp_id,
+                        run_id=run_id,
+                        slice_id=slice_obj.slice_id,
+                        plugin_slug=resolved_slug,
+                        plugin_version=resolved_ver,
+                        track=slice_obj.track,
+                        severity_tier=slice_obj.severity_tier,
+                        priority_score=slice_obj.priority_score,
+                        title=f"Invalid Analyst Spec ({slice_obj.entrypoint.get('hook_or_route')})",
+                        violated_invariant="unauthorized_state_mutation",
+                        root_cause_summary=str(schema_exc),
+                        entrypoint=slice_obj.entrypoint,
+                        call_chain=slice_obj.call_chain,
+                        verification_spec=None,
+                        analyst_call_id=schema_call_rec.call_id,
+                        analyst_model=analyst_model,
+                        initial_status=STATUS_SPEC_INVALID,
+                    )
+                    store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_SPEC_INVALID)
+                    continue
 
             analyst_final_decision = decision_1
             analyst_final_call = self._record_turn(
@@ -689,8 +743,39 @@ class SwampFenceOrchestrator:
                 )
 
             if analyst_final_decision.decision == "DISMISS_SAFE":
-                store.mark_slice_processed(run_id, slice_obj.slice_id, "DISMISSED_SAFE_BY_ANALYST")
-                continue
+                fallback_dec = None
+                if verify_in_lab:
+                    fallback_dec = build_deterministic_fallback_spec(
+                        slice_obj,
+                        hypothesis_id=hyp_id,
+                        lab_fixtures=lab_fixtures,
+                    )
+                if fallback_dec is None:
+                    store.mark_slice_processed(run_id, slice_obj.slice_id, "DISMISSED_SAFE_BY_ANALYST")
+                    continue
+                analyst_final_decision = fallback_dec
+                det_sha = hashlib.sha256(
+                    f"{slice_obj.slice_id}|{fallback_dec.violated_invariant}|deterministic_fallback".encode("utf-8")
+                ).hexdigest()
+                analyst_final_call = store.record_llm_call(
+                    LLMCallRecord(
+                        call_id=f"{resp_1.call_id}-det",
+                        run_id=run_id,
+                        slice_id=slice_obj.slice_id,
+                        hypothesis_id=None,
+                        agent_role="analyst_deterministic_fallback",
+                        model_selector=analyst_model,
+                        gateway=analyst_model.split("/", 1)[0] if "/" in analyst_model else "default",
+                        prompt_sha256=resp_1.prompt_sha256,
+                        response_sha256=det_sha,
+                        input_tokens=0,
+                        output_tokens=0,
+                        total_tokens=0,
+                        latency_ms=0,
+                        cached=True,
+                        decision="FALLBACK_DETERMINISTIC_SPEC",
+                    )
+                )
 
             assert analyst_final_decision.verification_spec is not None
             assert analyst_final_decision.verification_spec_raw is not None
@@ -774,6 +859,7 @@ class SwampFenceOrchestrator:
                         hypothesis_id=hyp_id,
                         plugin_slug=resolved_slug,
                         violated_invariant=analyst_final_decision.violated_invariant,
+                        entrypoint=slice_obj.entrypoint,
                     )
                 except SpecValidationError as exc:
                     sk_call = self._record_turn(
@@ -827,7 +913,7 @@ class SwampFenceOrchestrator:
 
             store.mark_verifying(hyp_id)
             try:
-                oracle_res: OracleResult = self.oracle.verify(
+                oracle_res: OracleResult | None = self.oracle.verify(
                     active_spec,
                     evidence_root=store.evidence_dir,
                 )
@@ -840,8 +926,123 @@ class SwampFenceOrchestrator:
                 store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_ERROR)
                 continue
 
+            # --- Stage 5B: Bounded Oracle-Feedback Spec Repair (fixes one-shot wrong path/action/params) ---
+            max_repairs = max(0, int(getattr(budget, "max_spec_repairs_per_hypothesis", 0)))
+            repairs_done = 0
+            repair_gateway_down = False
+            while (
+                oracle_res is not None
+                and not oracle_res.passed
+                and oracle_res.verdict in ("SAFE_OR_BLOCKED", "BENIGN_INTENDED_BEHAVIOR")
+                and repairs_done < max_repairs
+                and tokens_spent < budget.max_tokens_per_run
+                and calls_spent < budget.max_llm_calls_per_run
+            ):
+                repairs_done += 1
+                prior_doc = store.get_hypothesis(hyp_id)
+                repair_prompt = build_spec_repair_user_prompt(
+                    slice_obj,
+                    prior_spec=prior_doc.get("verification_spec") or {},
+                    oracle_feedback=oracle_res.to_dict(),
+                    lab_fixtures=lab_fixtures,
+                    expanded_helper=expanded_helper_doc,
+                    blind_mode=blind_discovery_mode,
+                )
+                rep_resp = self.transport.ask_structured(
+                    role="analyst_repair",
+                    model=analyst_model,
+                    system_prompt=ANALYST_SYSTEM_PROMPT,
+                    user_prompt=repair_prompt,
+                    use_cache=use_llm_cache,
+                )
+                if not rep_resp.cached:
+                    tokens_spent += rep_resp.total_tokens
+                    calls_spent += 1
+
+                if rep_resp.fatal_gateway_error or rep_resp.parsed_json is None:
+                    self._record_turn(
+                        store,
+                        run_id=run_id,
+                        slice_id=slice_obj.slice_id,
+                        hypothesis_id=hyp_id,
+                        resp=rep_resp,
+                        decision="LLM_ERROR",
+                    )
+                    if rep_resp.fatal_gateway_error:
+                        final_run_status = "GATEWAY_ERROR_PAUSED"
+                        repair_gateway_down = True
+                    break
+
+                try:
+                    rep_dec = parse_analyst_decision(
+                        rep_resp.parsed_json,
+                        hypothesis_id=hyp_id,
+                        slice_obj=slice_obj,
+                        allow_expansion=False,
+                    )
+                except SpecValidationError:
+                    self._record_turn(
+                        store,
+                        run_id=run_id,
+                        slice_id=slice_obj.slice_id,
+                        hypothesis_id=hyp_id,
+                        resp=rep_resp,
+                        decision="INVALID_SCHEMA",
+                    )
+                    break
+
+                self._record_turn(
+                    store,
+                    run_id=run_id,
+                    slice_id=slice_obj.slice_id,
+                    hypothesis_id=hyp_id,
+                    resp=rep_resp,
+                    decision=f"SPEC_REPAIR_{rep_dec.decision}",
+                )
+                if rep_dec.decision != "PROPOSE_HYPOTHESIS" or rep_dec.verification_spec is None:
+                    break
+
+                active_spec = rep_dec.verification_spec
+                store.update_verification_spec(hyp_id, rep_dec.verification_spec_raw or {})
+                store.mark_verifying(hyp_id)
+                try:
+                    oracle_res = self.oracle.verify(
+                        active_spec,
+                        evidence_root=store.evidence_dir,
+                    )
+                except (SwampFenceError, ValueError) as exc:
+                    store.record_non_confirmed_outcome(
+                        hyp_id,
+                        status=STATUS_ERROR,
+                        reason=str(exc),
+                    )
+                    store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_ERROR)
+                    oracle_res = None
+                    break
+
+            if repair_gateway_down:
+                store.record_non_confirmed_outcome(
+                    hyp_id,
+                    status=STATUS_ERROR,
+                    reason="Gateway error while repairing the verification spec.",
+                )
+                store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_ERROR)
+                break
+
+            if oracle_res is None:
+                continue
+
             if oracle_res.passed:
-                promoted_doc = store.promote_confirmed(hyp_id, oracle_res)
+                try:
+                    promoted_doc = store.promote_confirmed(hyp_id, oracle_res)
+                except SwampFenceError as exc:
+                    store.record_non_confirmed_outcome(
+                        hyp_id,
+                        status=STATUS_ERROR,
+                        reason=str(exc),
+                    )
+                    store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_ERROR)
+                    continue
                 WordfenceDossierGenerator().write_dossier(promoted_doc, store.reports_dir)
                 store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_CONFIRMED)
             else:
@@ -941,8 +1142,15 @@ class SwampFenceOrchestrator:
         novel_hits: list[dict[str, Any]] = []
         winning_dossiers: list[dict[str, Any]] = []
         campaign_status = "EXHAUSTED_CANDIDATES_NO_HIT"
+        campaign_started = time.monotonic()
+        max_campaign_seconds = float(getattr(self.sf_config.budget, "max_campaign_seconds", 0.0))
 
         for target_item in targets_queue:
+            if max_campaign_seconds > 0 and (
+                time.monotonic() - campaign_started >= max_campaign_seconds
+            ):
+                campaign_status = "CAMPAIGN_TIME_BUDGET_REACHED"
+                break
             if campaign_tokens >= max_campaign_tokens:
                 campaign_status = "CAMPAIGN_BUDGET_REACHED"
                 break

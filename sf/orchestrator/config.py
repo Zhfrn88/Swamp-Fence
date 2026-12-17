@@ -57,6 +57,9 @@ class TokenBudgetPolicy:
     max_slices_per_plugin: int = 25
     min_slice_priority_score: float = 25.0
     allow_one_hop_symbol_expansion: bool = True
+    max_spec_repairs_per_hypothesis: int = 1
+    max_seconds_per_plugin: float = 480.0
+    max_campaign_seconds: float = 7200.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +68,9 @@ class TokenBudgetPolicy:
             "max_slices_per_plugin": self.max_slices_per_plugin,
             "min_slice_priority_score": self.min_slice_priority_score,
             "allow_one_hop_symbol_expansion": self.allow_one_hop_symbol_expansion,
+            "max_spec_repairs_per_hypothesis": self.max_spec_repairs_per_hypothesis,
+            "max_seconds_per_plugin": self.max_seconds_per_plugin,
+            "max_campaign_seconds": self.max_campaign_seconds,
         }
 
     @classmethod
@@ -78,6 +84,15 @@ class TokenBudgetPolicy:
             min_slice_priority_score=float(d.get("min_slice_priority_score", base.min_slice_priority_score)),
             allow_one_hop_symbol_expansion=bool(
                 d.get("allow_one_hop_symbol_expansion", base.allow_one_hop_symbol_expansion)
+            ),
+            max_spec_repairs_per_hypothesis=max(
+                0, int(d.get("max_spec_repairs_per_hypothesis", base.max_spec_repairs_per_hypothesis))
+            ),
+            max_seconds_per_plugin=max(
+                0.0, float(d.get("max_seconds_per_plugin", base.max_seconds_per_plugin))
+            ),
+            max_campaign_seconds=max(
+                0.0, float(d.get("max_campaign_seconds", base.max_campaign_seconds))
             ),
         )
 

@@ -559,6 +559,29 @@ class EngagementStore:
 
         return self._sync_hypothesis_mirror(hypothesis_id)
 
+    def update_verification_spec(
+        self,
+        hypothesis_id: str,
+        verification_spec: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Replace the stored VerificationSpec after a bounded oracle-driven spec repair (no status change)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM hypotheses WHERE hypothesis_id = ?",
+                (hypothesis_id,),
+            ).fetchone()
+            if row is None:
+                raise InvariantViolationError(f"Hipotesis tidak ditemukan: {hypothesis_id!r}")
+            conn.execute(
+                "UPDATE hypotheses SET verification_spec_json = ?, updated_at = ? WHERE hypothesis_id = ?",
+                (
+                    json.dumps(verification_spec, ensure_ascii=False),
+                    _utc_now_iso(),
+                    hypothesis_id,
+                ),
+            )
+        return self._sync_hypothesis_mirror(hypothesis_id)
+
     def mark_verifying(self, hypothesis_id: str) -> None:
         with self._connect() as conn:
             conn.execute(

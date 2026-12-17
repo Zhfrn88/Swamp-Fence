@@ -228,7 +228,7 @@ class OMPHeadlessBridge:
         cache_dir: Path,
         *,
         timeout_sec: int = 180,
-        max_json_retries: int = 2,
+        max_json_retries: int = 1,
     ) -> None:
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)

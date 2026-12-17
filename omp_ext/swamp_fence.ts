@@ -30,7 +30,7 @@ async function runSF(
       cwd: sfRoot(),
       env: process.env,
       timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
+      maxBuffer: 32 * 1024 * 1024,
     });
     const text = (stdout || stderr || "(ok)").trim();
     return { ok: true, out: text };
@@ -159,8 +159,20 @@ export default async function (pi: any) {
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
       ctx?.ui?.notify?.("Swamp Fence memulai eksekusi pipeline otonom...", "info");
-      const res = await runSF(["run", ...tokens], 30 * 60_000);
+      const res = await runSF(["run", ...tokens], 60 * 60_000);
       ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-auto", {
+    description: "Fully automated Wordfence Hunt dari OMP (auto-init lab, auto-sync Wordfence, auto-pick model, hunt -> dossier)",
+    async handler(args: string, ctx: any) {
+      const tokens = splitArgs(args);
+      const baseArgs = ["hunt", "--min-installs", "1000", "--max-installs", "50000", "--max-plugins", "5"];
+      const huntArgs = tokens.length > 0 ? [...baseArgs, ...tokens] : baseArgs;
+      ctx?.ui?.notify?.("Swamp Fence Auto-Hunt berjalan penuh (preflight lab + Wordfence + roles + hunt + oracle)...", "info");
+      const res = await runSF(huntArgs, 6 * 60 * 60_000);
+      ctx?.ui?.notify?.(res.out.slice(0, 6000), res.ok ? "info" : "error");
     },
   });
 
@@ -170,8 +182,8 @@ export default async function (pi: any) {
       const tokens = splitArgs(args);
       if (tokens.length > 0) {
         ctx?.ui?.notify?.(`Swamp Fence menjalankan Wordfence Auto-Hunt (${tokens.join(" ")})...`, "info");
-        const res = await runSF(["hunt", ...tokens], 60 * 60_000);
-        ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+        const res = await runSF(["hunt", ...tokens], 6 * 60 * 60_000);
+        ctx?.ui?.notify?.(res.out.slice(0, 6000), res.ok ? "info" : "error");
         return;
       }
 
@@ -199,8 +211,8 @@ export default async function (pi: any) {
         "Swamp Fence memulai Autonomous Wordfence Bug Hunting (Step 1 s/d terbukti di Docker tanpa ubah kode asli plugin)...",
         "info",
       );
-      const res = await runSF(huntArgs, 60 * 60_000);
-      ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+      const res = await runSF(huntArgs, 6 * 60 * 60_000);
+      ctx?.ui?.notify?.(res.out.slice(0, 6000), res.ok ? "info" : "error");
     },
   });
 

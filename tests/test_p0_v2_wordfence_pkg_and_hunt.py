@@ -1046,6 +1046,546 @@ class WordfenceExclusiveV2Tests(unittest.TestCase):
             self.assertEqual(mcamp.plugin_runs[0]["outcome"], "RUN_ERROR")
             self.assertEqual(mcamp.plugin_runs[1]["plugin_slug"], "good-plugin")
 
+    def test_entrypoint_ajax_spec_alignment_and_boundary_duplicate_matching(self) -> None:
+        from sf.intake.wordfence import KnownAdvisory
+        from sf.novelty.assessor import advisory_matches_entrypoint
+        from sf.orchestrator.prompts import parse_analyst_decision, normalize_verification_spec_dict
+        from sf.wp_slicer.models import CompactSlice
+
+        ep = {
+            "kind": "wp_ajax",
+            "hook_or_route": "wp_ajax_tm_save_acl",
+            "action_name": "tm_save_acl",
+            "registered_file": "includes/class-acl-controller.php",
+        }
+        aligned = normalize_verification_spec_dict(
+            {
+                "actor": "logged_in",
+                "probe_request": {
+                    "method": "POST",
+                    "path": "/",
+                    "form": {"action": "wp_ajax_tm_save_acl", "role": "subscriber"},
+                },
+                "assertions": {},
+            },
+            hypothesis_id="H-AJAX-1",
+            plugin_slug="demo",
+            violated_invariant="unauthorized_state_mutation",
+            entrypoint=ep,
+        )
+        self.assertEqual(aligned.actor, "subscriber")
+        self.assertEqual(aligned.probe_request["path"], "/wp-admin/admin-ajax.php")
+        self.assertEqual(aligned.probe_request["form"]["action"], "tm_save_acl")
+        self.assertEqual(aligned.probe_request["form"]["role"], "subscriber")
+
+        def _adv(title: str, cwe_id: int) -> KnownAdvisory:
+            return KnownAdvisory(
+                advisory_id="adv-1",
+                slug="demo",
+                software_type="plugin",
+                title=title,
+                cve="CVE-2026-11111",
+                cwe_id=cwe_id,
+                cwe_name="",
+                cvss_score=7.5,
+                cvss_rating="High",
+                cvss_vector="",
+                affected_ranges=[],
+                patched_versions=[],
+                published="",
+                references=[],
+            )
+
+        save_ep = {"action_name": "save", "registered_file": "includes/class-widget.php"}
+        self.assertFalse(
+            advisory_matches_entrypoint(
+                _adv("Demo <= 1.0 - XSS in saved fields", 79),
+                save_ep,
+                "unauthorized_state_mutation",
+            )
+        )
+        self.assertFalse(
+            advisory_matches_entrypoint(
+                _adv("Demo <= 1.0 - XSS via save action", 79),
+                save_ep,
+                "unauthorized_state_mutation",
+            )
+        )
+        self.assertTrue(
+            advisory_matches_entrypoint(
+                _adv("Demo <= 1.0 - Missing Authorization via save action", 862),
+                save_ep,
+                "unauthorized_state_mutation",
+            )
+        )
+
+        slice_obj = CompactSlice(
+            slice_id="SL-001-aaaa1111",
+            plugin_slug="demo",
+            track="auth_priv_esc",
+            severity_tier="HIGH",
+            priority_score=80.0,
+            entrypoint=ep,
+            call_chain=["TM_Acl_Controller::save_acl", "OptionRepo::write_key"],
+            reachable_sinks=[{"track": "auth_priv_esc", "sink": "update_option"}],
+            reachable_sources=[],
+            effective_guards={"has_strong_capability": False, "has_enforced_nonce": False},
+            static_risk_flags=["NO_CAPABILITY_CHECK"],
+            code_blocks=[{"symbol": "TM_Acl_Controller::save_acl", "role": "entrypoint", "file": "includes/class-acl-controller.php", "start_line": 1, "end_line": 5, "code": "1 | code"}],
+            total_code_lines=5,
+            expandable_callees=["OptionRepo::write_key"],
+        )
+        expand_dec = parse_analyst_decision(
+            {"decision": "EXPAND_SYMBOL", "symbol": "write_key", "reason": "helper guard check"},
+            hypothesis_id="H-AJAX-1",
+            slice_obj=slice_obj,
+            allow_expansion=True,
+        )
+        self.assertEqual(expand_dec.expand_symbol, "OptionRepo::write_key")
+
+    def test_bounded_oracle_feedback_spec_repair_confirms_missed_ajax_handler(self) -> None:
+        from sf.oracle.evaluator import OracleResult
+        from sf.wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lab").mkdir()
+            lab_cfg = LabConfig(repo_root=root)
+            lab_cfg.runtime_dir.mkdir(parents=True, exist_ok=True)
+            lab_cfg.actors_file.write_text(
+                json.dumps(
+                    {
+                        "fixtures": {"canary_option": "sf_canary_option"},
+                        "actors": {
+                            r: {"id": i, "login": f"u{i}", "password": "p", "role": r}
+                            for i, r in enumerate(
+                                ("unauthenticated", "subscriber", "contributor", "author", "editor", "administrator")
+                            )
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sf_cfg = SwampFenceConfig(
+                roles={
+                    "orchestrator": "gwA/orch",
+                    "analyst": "gwA/analyst",
+                    "skeptic": "gwB/skeptic",
+                    "verifier": "gwA/fast",
+                    "collector": "gwA/fast",
+                },
+                require_independent_skeptic=True,
+                budget=TokenBudgetPolicy(max_slices_per_plugin=1, max_tokens_per_run=50_000, max_llm_calls_per_run=20),
+            )
+
+            sl = CompactSlice(
+                slice_id="SL-001-eeee1111",
+                plugin_slug="demo-plugin",
+                track="auth_priv_esc",
+                severity_tier="HIGH",
+                priority_score=90.0,
+                entrypoint={
+                    "kind": "wp_ajax",
+                    "hook_or_route": "wp_ajax_tm_save_acl",
+                    "action_name": "tm_save_acl",
+                    "callback": "TM_Acl_Controller::save_acl",
+                    "registered_file": "includes/class-acl-controller.php",
+                },
+                call_chain=["TM_Acl_Controller::save_acl"],
+                reachable_sinks=[{"track": "auth_priv_esc", "sink": "update_option"}],
+                reachable_sources=[{"kind": "superglobal", "source": "$_POST", "param": "role"}],
+                effective_guards={"has_strong_capability": False, "has_enforced_nonce": False},
+                static_risk_flags=["NO_CAPABILITY_CHECK"],
+                code_blocks=[{"symbol": "TM_Acl_Controller::save_acl", "role": "entrypoint", "file": "includes/class-acl-controller.php", "start_line": 1, "end_line": 5, "code": "1 | code"}],
+                total_code_lines=5,
+            )
+            report = SliceReport(
+                plugin_slug="demo-plugin",
+                php_files_scanned=1,
+                php_files_parsed=1,
+                parse_error_count=0,
+                total_symbols=2,
+                total_entrypoints_found=1,
+                safe_pruned_count=0,
+                no_sink_or_input_pruned_count=0,
+                candidate_slice_count=1,
+                static_reduction_pct=0.0,
+                pruned_entrypoints=[],
+                slices=[sl],
+            )
+            sym_store = SymbolLookupStore({})
+
+            class _RepairTransport:
+                def __init__(self) -> None:
+                    self.roles: list[str] = []
+
+                def ask_structured(self, *, role, model, system_prompt, user_prompt, use_cache=True):
+                    self.roles.append(role)
+                    payload = json.loads(user_prompt)
+                    if role == "analyst":
+                        spec = {
+                            "actor": "logged_in",
+                            "probe_request": {
+                                "method": "POST",
+                                "path": "/",
+                                "form": {"action": "wp_ajax_tm_save_acl"},
+                            },
+                            "assertions": {},
+                        }
+                        dec = {
+                            "decision": "PROPOSE_HYPOTHESIS",
+                            "title": "demo-plugin - Unauthenticated ACL Save",
+                            "severity_tier": "HIGH",
+                            "violated_invariant": "unauthorized_state_mutation",
+                            "root_cause_summary": "save_acl lacks current_user_can check",
+                            "verification_spec": spec,
+                        }
+                    elif role == "skeptic":
+                        dec = {
+                            "decision": "APPROVE_FOR_ORACLE",
+                            "reasons": ["save_acl has no capability guard"],
+                            "refined_verification_spec": None,
+                        }
+                    elif role == "analyst_repair":
+                        self.assert_is_repair(payload)
+                        spec = {
+                            "actor": "subscriber",
+                            "probe_request": {
+                                "method": "POST",
+                                "path": "/wp-admin/admin-ajax.php",
+                                "form": {"action": "tm_save_acl", "role": "subscriber"},
+                            },
+                            "assertions": {},
+                        }
+                        dec = {
+                            "decision": "PROPOSE_HYPOTHESIS",
+                            "title": "demo-plugin - Unauthenticated ACL Save",
+                            "severity_tier": "HIGH",
+                            "violated_invariant": "unauthorized_state_mutation",
+                            "root_cause_summary": "save_acl lacks current_user_can check",
+                            "verification_spec": spec,
+                        }
+                    else:
+                        raise AssertionError(f"unexpected role: {role}")
+                    raw = json.dumps(dec)
+                    return LLMResponse(
+                        call_id=f"call_{len(self.roles):03d}",
+                        role=role,
+                        model=model,
+                        gateway=model.split("/")[0],
+                        raw_text=raw,
+                        parsed_json=dec,
+                        prompt_sha256="a" * 64,
+                        response_sha256="b" * 64,
+                        input_tokens=100,
+                        output_tokens=50,
+                        total_tokens=150,
+                        latency_ms=5,
+                        cached=False,
+                    )
+
+                @staticmethod
+                def assert_is_repair(payload: dict[str, Any]) -> None:
+                    assert payload.get("repair_round") is True
+                    diag = (payload.get("oracle_feedback") or {}).get("diagnostics") or {}
+                    assert diag.get("http_status") == 400
+                    route = diag.get("route") or {}
+                    assert route.get("ajax_has_priv_hook") is True
+
+            class _RepairOracle:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def verify(self, spec, *, evidence_root):
+                    self.calls += 1
+                    form = spec.probe_request.get("form") or {}
+                    ok = (
+                        str(spec.probe_request.get("path") or "") == "/wp-admin/admin-ajax.php"
+                        and form.get("action") == "tm_save_acl"
+                        and form.get("role") == "subscriber"
+                        and spec.actor == "subscriber"
+                    )
+                    hdir = Path(evidence_root) / spec.hypothesis_id
+                    hdir.mkdir(parents=True, exist_ok=True)
+                    refs: list[dict[str, str]] = []
+                    sig = "a1b2c3d4" if ok else "SAFE"
+                    for role, fname, content in (
+                        ("verification_spec", "verification_spec.json", {"hypothesis_id": spec.hypothesis_id}),
+                        ("replay_01", "replay_01.json", {"replay_index": 1, "violated": ok, "signature": sig}),
+                        ("replay_02", "replay_02.json", {"replay_index": 2, "violated": ok, "signature": sig}),
+                    ):
+                        raw = json.dumps(content, sort_keys=True).encode("utf-8")
+                        (hdir / fname).write_bytes(raw)
+                        refs.append({"role": role, "file": fname, "sha256": hashlib.sha256(raw).hexdigest()})
+                    manifest_raw = json.dumps(
+                        {"hypothesis_id": spec.hypothesis_id, "artifacts": refs},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    (hdir / "manifest.json").write_bytes(manifest_raw)
+                    return OracleResult(
+                        hypothesis_id=spec.hypothesis_id,
+                        plugin_slug=spec.plugin_slug,
+                        invariant_class=spec.invariant_class,
+                        actor=spec.actor,
+                        passed=ok,
+                        verdict="CONFIRMED_VIOLATION" if ok else "SAFE_OR_BLOCKED",
+                        replay_count=2,
+                        replay_consistent=True,
+                        violation_signatures=[sig, sig],
+                        signals=["option_modified:sf_canary_option"] if ok else [],
+                        evidence_dir=str(hdir),
+                        manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+                        evidence_refs=refs,
+                        plugin_integrity={"plugin_unmodified_verified": True, "plugin_tree_sha256": "f" * 64},
+                        diagnostics={
+                            "http_status": 200 if ok else 400,
+                            "route": {
+                                "is_ajax": True,
+                                "ajax_action": "tm_save_acl",
+                                "ajax_has_priv_hook": True,
+                                "ajax_has_nopriv_hook": False,
+                            },
+                        },
+                    )
+
+            transport = _RepairTransport()
+            oracle = _RepairOracle()
+            orch = SwampFenceOrchestrator(
+                lab_config=lab_cfg,
+                sf_config=sf_cfg,
+                transport=transport,
+                oracle=oracle,  # type: ignore[arg-type]
+            )
+            res = orch.run_target(
+                "demo-plugin",
+                plugin_slug="demo-plugin",
+                plugin_version="1.0.0",
+                verify_in_lab=True,
+                precomputed_slices=(report, sym_store),
+            )
+
+            self.assertEqual(oracle.calls, 2)
+            self.assertEqual(transport.roles, ["analyst", "skeptic", "analyst_repair"])
+            self.assertEqual(res.run_status, "COMPLETED")
+            self.assertEqual(len(res.confirmed_findings), 1)
+            finding = res.confirmed_findings[0]
+            self.assertEqual(finding["verification_spec"]["actor"], "subscriber")
+            self.assertEqual(finding["verification_spec"]["probe_request"]["form"]["action"], "tm_save_acl")
+            self.assertEqual(finding["verification_spec"]["probe_request"]["form"]["role"], "subscriber")
+            self.assertEqual(finding["oracle"]["attempts"], 2)
+
+    def test_deterministic_fallback_reaches_lab_when_analyst_dismisses_high_signal_slice(self) -> None:
+        from sf.oracle.evaluator import OracleResult
+        from sf.wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lab").mkdir()
+            lab_cfg = LabConfig(repo_root=root)
+            lab_cfg.runtime_dir.mkdir(parents=True, exist_ok=True)
+            lab_cfg.actors_file.write_text(
+                json.dumps(
+                    {
+                        "fixtures": {"canary_option": "sf_canary_option"},
+                        "actors": {
+                            r: {"id": i, "login": f"u{i}", "password": "p", "role": r}
+                            for i, r in enumerate(
+                                ("unauthenticated", "subscriber", "contributor", "author", "editor", "administrator")
+                            )
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sf_cfg = SwampFenceConfig(
+                roles={
+                    "orchestrator": "gwA/orch",
+                    "analyst": "gwA/analyst",
+                    "skeptic": "gwB/skeptic",
+                    "verifier": "gwA/fast",
+                    "collector": "gwA/fast",
+                },
+                require_independent_skeptic=True,
+                budget=TokenBudgetPolicy(
+                    max_slices_per_plugin=1,
+                    max_tokens_per_run=50_000,
+                    max_llm_calls_per_run=20,
+                    max_seconds_per_plugin=0.0,
+                ),
+            )
+
+            sl = CompactSlice(
+                slice_id="SL-001-feed0001",
+                plugin_slug="demo-plugin",
+                track="auth_priv_esc",
+                severity_tier="CRITICAL",
+                priority_score=95.0,
+                entrypoint={
+                    "kind": "rest_route",
+                    "hook_or_route": "/wp-json/tm/v1/acl-import",
+                    "action_name": "/wp-json/tm/v1/acl-import",
+                    "default_auth": "unauthenticated",
+                    "callback": "TM_Acl_Controller::import_acl",
+                    "permission_callback": "__return_true",
+                    "registered_file": "includes/class-acl-controller.php",
+                },
+                call_chain=["TM_Acl_Controller::import_acl"],
+                reachable_sinks=[{"track": "auth_priv_esc", "sink": "$wpdb->update"}],
+                reachable_sources=[],
+                effective_guards={
+                    "has_strong_capability": False,
+                    "has_any_enforced_capability": False,
+                    "has_enforced_nonce": False,
+                },
+                static_risk_flags=[
+                    "UNAUTH_ENTRYPOINT",
+                    "REST_PERMISSION_RETURN_TRUE",
+                    "NO_CAPABILITY_CHECK",
+                ],
+                code_blocks=[
+                    {
+                        "symbol": "TM_Acl_Controller::import_acl",
+                        "role": "entrypoint",
+                        "file": "includes/class-acl-controller.php",
+                        "start_line": 1,
+                        "end_line": 8,
+                        "code": (
+                            "1 | public static function import_acl($request) {\n"
+                            "2 |     $role = $request->get_param('role');\n"
+                            "3 |     $policy = $request->get_param('policy');\n"
+                            "4 |     TM_Acl_Repo::write_acl_row($role, $policy);\n"
+                            "5 | }"
+                        ),
+                    }
+                ],
+                total_code_lines=5,
+            )
+            report = SliceReport(
+                plugin_slug="demo-plugin",
+                php_files_scanned=1,
+                php_files_parsed=1,
+                parse_error_count=0,
+                total_symbols=2,
+                total_entrypoints_found=1,
+                safe_pruned_count=0,
+                no_sink_or_input_pruned_count=0,
+                candidate_slice_count=1,
+                static_reduction_pct=0.0,
+                pruned_entrypoints=[],
+                slices=[sl],
+            )
+            sym_store = SymbolLookupStore({})
+
+            class _DismissTransport:
+                def __init__(self) -> None:
+                    self.roles: list[str] = []
+
+                def ask_structured(self, *, role, model, system_prompt, user_prompt, use_cache=True):
+                    self.roles.append(role)
+                    if role == "analyst":
+                        dec = {"decision": "DISMISS_SAFE", "reason": "model judged the route safe"}
+                    elif role == "skeptic":
+                        dec = {
+                            "decision": "APPROVE_FOR_ORACLE",
+                            "reasons": ["REST permission_callback is __return_true without capability guard"],
+                            "refined_verification_spec": None,
+                        }
+                    else:
+                        raise AssertionError(f"unexpected role: {role}")
+                    raw = json.dumps(dec)
+                    return LLMResponse(
+                        call_id=f"dismiss_{len(self.roles):03d}",
+                        role=role,
+                        model=model,
+                        gateway=model.split("/")[0],
+                        raw_text=raw,
+                        parsed_json=dec,
+                        prompt_sha256="a" * 64,
+                        response_sha256="b" * 64,
+                        input_tokens=100,
+                        output_tokens=50,
+                        total_tokens=150,
+                        latency_ms=5,
+                        cached=False,
+                    )
+
+            class _FallbackOracle:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def verify(self, spec, *, evidence_root):
+                    self.calls += 1
+                    body = spec.probe_request.get("json_body") or {}
+                    ok = (
+                        str(spec.probe_request.get("path") or "") == "/wp-json/tm/v1/acl-import"
+                        and spec.actor == "unauthenticated"
+                        and body.get("role") == "sf_probe_marker"
+                        and body.get("policy") == "sf_probe_marker"
+                    )
+                    hdir = Path(evidence_root) / spec.hypothesis_id
+                    hdir.mkdir(parents=True, exist_ok=True)
+                    refs: list[dict[str, str]] = []
+                    sig = "fallback12345678" if ok else "SAFE"
+                    for role, fname, content in (
+                        ("verification_spec", "verification_spec.json", {"hypothesis_id": spec.hypothesis_id}),
+                        ("replay_01", "replay_01.json", {"replay_index": 1, "violated": ok, "signature": sig}),
+                        ("replay_02", "replay_02.json", {"replay_index": 2, "violated": ok, "signature": sig}),
+                    ):
+                        raw = json.dumps(content, sort_keys=True).encode("utf-8")
+                        (hdir / fname).write_bytes(raw)
+                        refs.append({"role": role, "file": fname, "sha256": hashlib.sha256(raw).hexdigest()})
+                    manifest_raw = json.dumps(
+                        {"hypothesis_id": spec.hypothesis_id, "artifacts": refs},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    (hdir / "manifest.json").write_bytes(manifest_raw)
+                    return OracleResult(
+                        hypothesis_id=spec.hypothesis_id,
+                        plugin_slug=spec.plugin_slug,
+                        invariant_class=spec.invariant_class,
+                        actor=spec.actor,
+                        passed=ok,
+                        verdict="CONFIRMED_VIOLATION" if ok else "SAFE_OR_BLOCKED",
+                        replay_count=2,
+                        replay_consistent=True,
+                        violation_signatures=[sig, sig],
+                        signals=["custom_table_mutated:wp_tm_acls"] if ok else [],
+                        evidence_dir=str(hdir),
+                        manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+                        evidence_refs=refs,
+                        plugin_integrity={"plugin_unmodified_verified": True, "plugin_tree_sha256": "f" * 64},
+                    )
+
+            transport = _DismissTransport()
+            oracle = _FallbackOracle()
+            orch = SwampFenceOrchestrator(
+                lab_config=lab_cfg,
+                sf_config=sf_cfg,
+                transport=transport,
+                oracle=oracle,  # type: ignore[arg-type]
+            )
+            res = orch.run_target(
+                "demo-plugin",
+                plugin_slug="demo-plugin",
+                plugin_version="1.0.0",
+                verify_in_lab=True,
+                precomputed_slices=(report, sym_store),
+            )
+
+            self.assertEqual(oracle.calls, 1)
+            self.assertEqual(transport.roles, ["analyst", "skeptic"])
+            self.assertEqual(res.run_status, "COMPLETED")
+            self.assertEqual(len(res.confirmed_findings), 1)
+            finding = res.confirmed_findings[0]
+            self.assertEqual(finding["violated_invariant"], "unauthorized_state_mutation")
+            self.assertEqual(finding["verification_spec"]["actor"], "unauthenticated")
+            body = finding["verification_spec"]["probe_request"]["json_body"]
+            self.assertEqual(body["role"], "sf_probe_marker")
+            self.assertEqual(body["policy"], "sf_probe_marker")
+            self.assertEqual(finding["oracle"]["replay_count"], 2)
+            self.assertEqual(res.summary["budget_usage"]["llm_calls_made"], 2)
+            self.assertEqual(res.summary["budget_usage"]["tokens_used"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

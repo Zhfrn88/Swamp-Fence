@@ -10,7 +10,7 @@ from typing import Any
 
 from .adapters.base import select_adapter_for_target
 from .adapters.detector import WordPressEcosystemDetector
-from .errors import SwampFenceError
+from .errors import LabError, SwampFenceError
 from .eval.ablation import ABLATION_VARIANTS, AblationEvaluator
 from .eval.corpus import CorpusManifest
 from .intake.patch_diff import PatchDiffAnalyzer
@@ -35,6 +35,61 @@ from .wp_slicer.runner import PhpAstRunner
 
 def _default_wf_db(cfg: LabConfig) -> Path:
     return cfg.repo_root / "cache" / "wordfence_index.sqlite3"
+
+
+def _preflight_campaign(
+    cfg: LabConfig,
+    lab: DockerLabManager,
+    sf_cfg: SwampFenceConfig,
+    *,
+    verify_in_lab: bool,
+) -> SwampFenceConfig:
+    """Self-provision roles, Wordfence index, and Docker lab so OMP-triggered hunts need zero manual setup."""
+    if not any(v.strip() for v in sf_cfg.roles.values()) or not sf_cfg.roles.get("analyst", "").strip():
+        try:
+            sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=True)
+        except SwampFenceError as exc:
+            raise SwampFenceError(
+                f"Gagal memilih model OMP otomatis: {exc}. "
+                "Pastikan `omp` terpasang & punya provider aktif, atau jalankan `sf roles --bootstrap`."
+            ) from exc
+    if not sf_cfg.roles.get("analyst", "").strip():
+        raise SwampFenceError(
+            "Model untuk role `analyst` belum dikonfigurasi. Jalankan `sf roles --bootstrap` atau `/sf-pick`."
+        )
+
+    wf_idx = WordfenceAdvisoryIndex(_default_wf_db(cfg))
+    if int(wf_idx.stats().get("total_rows") or 0) == 0:
+        try:
+            wf_idx.sync_from_wordfence_api()
+        except SwampFenceError as exc:
+            print(
+                json.dumps({"preflight_warning": f"Wordfence index sync dilewati: {exc}"}),
+                file=sys.stderr,
+            )
+
+    if verify_in_lab:
+        doc = lab.doctor()
+        if not doc.get("docker_cli_available"):
+            raise LabError("Docker CLI tidak ditemukan. Pasang Docker Desktop terlebih dahulu.")
+        if not doc.get("docker_daemon_running"):
+            raise LabError("Docker daemon belum berjalan. Nyalakan Docker Desktop lalu jalankan ulang.")
+        if not doc.get("compose_config_valid"):
+            raise LabError("Konfigurasi lab/docker-compose.yml tidak valid.")
+        if not (
+            doc.get("env_initialized")
+            and doc.get("actors_bootstrapped")
+            and doc.get("containers_running")
+        ):
+            print(
+                json.dumps({"preflight": "Menyiapkan lab WordPress + MariaDB otomatis (init/bootstrap)..."}),
+                file=sys.stderr,
+            )
+            lab.init_lab(build=True)
+            post = lab.doctor()
+            if not post.get("containers_running"):
+                raise LabError("Lab gagal berjalan setelah inisialisasi otomatis.")
+    return sf_cfg
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -402,8 +457,6 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.domain == "run":
             sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=False)
-            if not any(sf_cfg.roles.values()):
-                sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=True)
 
             chosen_target = (args.target or sf_cfg.active_target_source).strip()
             if not chosen_target:
@@ -411,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Target plugin belum dipilih. Gunakan `sf target <slug_or_path>` atau `sf run <slug_or_path>`."
                 )
 
+            sf_cfg = _preflight_campaign(cfg, lab, sf_cfg, verify_in_lab=not args.no_verify_lab)
             orchestrator = SwampFenceOrchestrator(lab_config=cfg, sf_config=sf_cfg, lab_manager=lab)
             use_skeptic = (not args.no_skeptic) and (args.mode != "ablation_single")
             result = orchestrator.run_target(
@@ -430,15 +484,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.domain == "hunt":
             sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=False)
-            if not any(sf_cfg.roles.values()):
-                sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=True)
 
-            orchestrator = SwampFenceOrchestrator(lab_config=cfg, sf_config=sf_cfg, lab_manager=lab)
             explicit_target = args.target.strip()
             if not explicit_target and args.active:
                 explicit_target = sf_cfg.active_target_source.strip()
                 if not explicit_target:
                     raise SwampFenceError("Belum ada target aktif. Pilih dulu dengan `sf target <slug_or_path>`.")
+
+            sf_cfg = _preflight_campaign(cfg, lab, sf_cfg, verify_in_lab=not args.no_verify_lab)
+            orchestrator = SwampFenceOrchestrator(lab_config=cfg, sf_config=sf_cfg, lab_manager=lab)
 
             max_inst = None if (args.max_installs is not None and int(args.max_installs) <= 0) else args.max_installs
             camp = orchestrator.run_campaign(

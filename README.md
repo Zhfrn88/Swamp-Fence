@@ -45,7 +45,7 @@ flowchart TD
 | **WordPress Ecosystem & PKG** | `sf/adapters/` (`detector.py`, `wordpress_php.py`), `sf/pkg/` | Rejects non-WordPress targets (`ScopeViolationError`), builds SQLite Program Knowledge Graph (`pkg.sqlite3`) covering WP hooks, WooCommerce, Gutenberg, Action Scheduler, and custom `$wpdb` tables. |
 | **Pattern-Free Invariants** | `sf/invariants/engine.py`, `sf/contracts/v2.py` | Discovers `PEER_INFERRED` authorization/ownership deviations and `cross_component_trust` flows (`External Writer -> StateEntity -> Cron/Reconciler`) without CVE signatures. |
 | **2-Pass PHP AST Slicer** | `sf/wp_slicer/`, `lab/scripts/ast_slicer.php` | Parses PHP 8 ASTs inside Docker using `nikic/php-parser`, resolves OOP callbacks, prunes deterministically guarded endpoints at 0 LLM tokens, and packs bounded `CompactSlice` JSONs. |
-| **Bounded Multi-Agent & OMP** | `sf/orchestrator/`, `omp_ext/swamp_fence.ts`, `.omp/` | Orchestrates `@analyst` and independent cross-gateway `@skeptic` under strict token/call budgets, plus `/sf-*` interactive OMP cockpit commands. |
+| **Bounded Multi-Agent & OMP** | `sf/orchestrator/`, `omp_ext/swamp_fence.ts`, `.omp/` | Orchestrates `@analyst` and independent cross-gateway `@skeptic` under strict token/call/wall-clock budgets, bounded schema + oracle-feedback spec repair, deterministic fallback specs for high-signal slices, self-provisioning preflight, plus `/sf-auto` and `/sf-*` interactive OMP cockpit commands. |
 | **Isolated Lab & Oracle** | `lab/`, `sf/lab/manager.py`, `sf/oracle/` | Manages hardened Docker Compose lab (`127.0.0.1:8088`, `internal: true` DB network), `sf-telemetry.php` white-box sensor, custom `$wpdb` table hashing (`capture_state.php`), counterfactual controls, `>= 2x` clean-reset replays, and unmodified-plugin SHA-256 verification. |
 | **Proof Gate & Novelty** | `sf/store/ledger.py`, `sf/novelty/` | SQLite WAL ledger with `CHECK` constraints + SHA-256 disk tamper gate (`promote_confirmed`), `BlindLeakageGuard`, and `PostFreezeNoveltyAssessor`. |
 | **Dossier & Evaluation** | `sf/report/` (`cvss.py`, `dossier.py`), `sf/eval/` | Generates FIRST.org CVSS v3.1 `[READY_FOR_HUMAN_REVIEW]` Markdown/JSON dossiers and runs 3-variant blind ablation benchmarks (`corpus/`). |
@@ -87,6 +87,7 @@ python -m sf.cli omp
 ```
 
 Available slash commands inside OMP:
+- `/sf-auto` — **Fully Automated Wordfence Hunt** (auto-prepares lab, Wordfence index, and OMP roles, then runs Step 1 through Step 6 with zero manual steps)
 - `/sf-hunt` — **Interactive Wordfence Auto-Hunt Menu** (select bounty install tier `1,000–50,000`, `10,000+`, `50,000+`, or active target; autonomously runs Step 1 through Step 6 and stops on the first confirmed non-duplicate bug)
 - `/sf-doctor` — Check Docker lab readiness, Wordfence SQLite index, and OMP roles
 - `/sf-pick` — Interactively assign OMP models per role (`orchestrator`, `analyst`, `skeptic`, `verifier`, `collector`)
@@ -99,6 +100,8 @@ Available slash commands inside OMP:
 ### 3. Headless CLI Commands
 ```powershell
 # Autonomous Wordfence bounty campaign (Step 1 WP.org Search -> Step 6 Novel Confirmed Dossier)
+# Self-provisioning: auto-picks OMP roles, auto-syncs Wordfence index, auto-inits the Docker lab,
+# and runs one bounded oracle-feedback spec repair before discarding a hypothesis.
 python -m sf.cli hunt --min-installs 1000 --max-installs 50000 --max-plugins 5
 
 # Hunt a single WordPress.org slug or local plugin .zip/directory

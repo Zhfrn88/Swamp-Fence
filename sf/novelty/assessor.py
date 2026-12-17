@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,50 @@ from typing import Any
 
 from ..errors import InvariantViolationError
 from ..intake.patch_diff import PatchDiffReport
-from ..intake.wordfence import WordfenceAdvisoryIndex
+from ..intake.wordfence import KnownAdvisory, WordfenceAdvisoryIndex
+
+# Wordfence advisory CWE families compatible with each supported invariant class.
+INVARIANT_TO_CWES: dict[str, set[int]] = {
+    "unauthorized_state_mutation": {284, 285, 862, 863, 269},
+    "authentication_bypass": {287, 288, 306},
+    "unauthorized_data_exposure": {200, 639, 862, 863},
+    "sql_structure_anomaly": {89},
+    "arbitrary_file_operation": {22, 73, 434, 98},
+    "csrf_state_mutation": {352},
+    "unescaped_output_reflection": {79},
+}
+
+
+def _contains_identifier(title_low: str, token: str) -> bool:
+    """Match an identifier token on word boundaries so 'save' never matches 'save_post' or 'saved'."""
+    tok = token.strip().lower()
+    if not tok:
+        return False
+    pattern = r"(?<![a-z0-9_])" + re.escape(tok) + r"(?![a-z0-9_])"
+    return re.search(pattern, title_low) is not None
+
+
+def advisory_matches_entrypoint(
+    advisory: KnownAdvisory,
+    entrypoint: dict[str, Any],
+    violated_invariant: str | None = None,
+) -> bool:
+    """Deterministic duplicate check: endpoint identifier in advisory title AND compatible CWE family."""
+    title_low = (advisory.title or "").lower()
+    action_tok = str(entrypoint.get("action_name") or "").strip().lower()
+    reg_file = Path(str(entrypoint.get("registered_file") or "")).name.lower()
+
+    endpoint_mentioned = (
+        (len(action_tok) >= 4 and _contains_identifier(title_low, action_tok))
+        or (len(reg_file) >= 6 and _contains_identifier(title_low, reg_file))
+    )
+    if not endpoint_mentioned:
+        return False
+
+    target_cwes = INVARIANT_TO_CWES.get(str(violated_invariant or ""), set())
+    if advisory.cwe_id and target_cwes:
+        return advisory.cwe_id in target_cwes
+    return True
 
 
 @dataclass(frozen=True)
@@ -98,8 +142,7 @@ class PostFreezeNoveltyAssessor:
         slug = str(hypothesis_doc.get("plugin_slug") or "").lower()
         ver = str(hypothesis_doc.get("plugin_version") or "")
         ep = hypothesis_doc.get("entrypoint") or {}
-        action_tok = str(ep.get("action_name") or ep.get("hook_or_route") or "").lower()
-        reg_file = Path(str(ep.get("registered_file") or "")).name.lower()
+        violated_invariant = str(hypothesis_doc.get("violated_invariant") or "")
 
         exact_advisory_hits: list[dict[str, Any]] = []
         component_advisory_hits: list[dict[str, Any]] = []
@@ -108,7 +151,6 @@ class PostFreezeNoveltyAssessor:
             ver_query = None if ver in ("", "local", "precomputed") else ver
             advisories = self.wordfence_index.lookup_plugin(slug, version=ver_query)
             for adv in advisories:
-                title_low = adv.title.lower()
                 rec = {
                     "advisory_id": adv.advisory_id,
                     "cve": adv.cve,
@@ -116,9 +158,7 @@ class PostFreezeNoveltyAssessor:
                     "cwe_id": adv.cwe_id,
                     "cvss_score": adv.cvss_score,
                 }
-                if (len(action_tok) >= 4 and action_tok in title_low) or (
-                    len(reg_file) >= 6 and reg_file in title_low
-                ):
+                if advisory_matches_entrypoint(adv, ep, violated_invariant):
                     exact_advisory_hits.append(rec)
                 else:
                     component_advisory_hits.append(rec)

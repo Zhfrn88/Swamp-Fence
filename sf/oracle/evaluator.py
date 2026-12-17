@@ -111,6 +111,7 @@ class OracleResult:
     manifest_sha256: str
     evidence_refs: list[dict[str, str]]
     plugin_integrity: dict[str, Any] = field(default_factory=dict)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +129,7 @@ class OracleResult:
             "manifest_sha256": self.manifest_sha256,
             "evidence_refs": [dict(r) for r in self.evidence_refs],
             "plugin_integrity": dict(self.plugin_integrity),
+            "diagnostics": dict(self.diagnostics),
         }
 
 
@@ -357,6 +359,7 @@ class DeterministicOracle:
         aggregated_signals: list[str] = []
         counterfactual_blocked_ok = True
         plugin_integrity_proof: dict[str, Any] = {}
+        last_cycle_diagnostics: dict[str, Any] = {}
 
         # Pre-flight Zero-Modification Proof: verify target plugin code is 100% untouched before running probes
         if isinstance(self.lab, DockerLabManager):
@@ -474,6 +477,21 @@ class DeterministicOracle:
                     if s not in aggregated_signals:
                         aggregated_signals.append(s)
 
+                last_cycle_diagnostics = {
+                    "replay_index": replay_idx,
+                    "http_status": probe_resp.status_code,
+                    "http_method": probe_resp.method,
+                    "http_url": probe_resp.url,
+                    "http_body_preview": probe_resp.body_text[:800],
+                    "route": dict(probe_trace.route),
+                    "capability_checks": list(probe_trace.capability_checks[-12:]),
+                    "nonce_checks": list(probe_trace.nonce_checks[-8:]),
+                    "db_last_error": probe_trace.db_last_error[:300],
+                    "state_diff_has_mutation": diff.has_any_mutation,
+                    "state_diff_signature": diff.structural_signature(),
+                    "cycle_signals": list(signals),
+                }
+
                 cycle_doc = {
                     "replay_index": replay_idx,
                     "violated": violated,
@@ -544,4 +562,9 @@ class DeterministicOracle:
             manifest_sha256=manifest_sha,
             evidence_refs=evidence_refs,
             plugin_integrity=plugin_integrity_proof,
+            diagnostics={
+                **last_cycle_diagnostics,
+                "counterfactual_blocked_ok": counterfactual_blocked_ok,
+                "cycles_recorded": len(cycle_violated),
+            },
         )

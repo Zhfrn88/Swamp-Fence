@@ -393,12 +393,17 @@ class DockerLabManager:
             installed_dir_name,
             wp_content_subdir=wp_content_subdir,
         )
+        original_file_digests = self.compute_installed_plugin_file_digests(
+            installed_dir_name,
+            wp_content_subdir=wp_content_subdir,
+        )
         integrity_doc = {
             "slug": resolved_slug,
             "installed_dir_name": installed_dir_name,
             "wp_content_subdir": wp_content_subdir,
             "original_archive_sha256": archive_sha256,
             "baseline_plugin_tree_sha256": tree_sha256,
+            "original_file_digests": original_file_digests,
         }
         integrity_file = self.config.runtime_dir / f"plugin_integrity_{resolved_slug}.json"
         tmp_if = integrity_file.with_suffix(".json.tmp")
@@ -454,8 +459,54 @@ class DockerLabManager:
             raise LabError(f"Digest SHA-256 tree target {dir_name!r} tidak valid: {digest!r}")
         return digest
 
+    def compute_installed_plugin_file_digests(
+        self,
+        dir_name: str,
+        *,
+        wp_content_subdir: str = "plugins",
+    ) -> dict[str, str]:
+        """Return `{relative_path: sha256}` for every file inside the installed target plugin/theme directory."""
+        if not _VALID_IDENTIFIER_RE.match(dir_name):
+            raise LabError(f"Nama direktori target tidak valid: {dir_name!r}")
+        if wp_content_subdir not in ("plugins", "themes"):
+            raise LabError(f"Subdir wp-content tidak valid: {wp_content_subdir!r}")
+        script = (
+            'set -e; PDIR="/var/www/html/wp-content/$1/$2"; '
+            'if [ ! -d "$PDIR" ]; then echo MISSING; exit 2; fi; '
+            'cd "$PDIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum'
+        )
+        proc = self._run_cmd(
+            self._compose_argv(
+                "exec",
+                "-T",
+                self.config.wp_service,
+                "bash",
+                "-c",
+                script,
+                "_",
+                wp_content_subdir,
+                dir_name,
+            ),
+            timeout=30,
+            check=True,
+        )
+        digests: dict[str, str] = {}
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            sha, sep, rel_path = line.partition("  ")
+            if not sep or len(sha) != 64 or not rel_path:
+                continue
+            clean_rel = rel_path[2:] if rel_path.startswith("./") else rel_path
+            if clean_rel:
+                digests[clean_rel] = sha
+        if not digests:
+            raise LabError(f"Direktori target {dir_name!r} tidak berisi file yang bisa di-hash.")
+        return digests
+
     def assert_plugin_unmodified(self, slug: str) -> dict[str, Any]:
-        """Verify 0 bytes of the installed WordPress plugin/theme code have been modified since vanilla installation."""
+        """Verify 0 bytes of every originally installed plugin/theme source file were modified."""
         integrity_file = self.config.runtime_dir / f"plugin_integrity_{slug}.json"
         if not integrity_file.is_file():
             raise InvariantViolationError(
@@ -465,8 +516,21 @@ class DockerLabManager:
         expected_sha = str(baseline_doc.get("baseline_plugin_tree_sha256") or "")
         dir_name = str(baseline_doc.get("installed_dir_name") or slug)
         subdir = str(baseline_doc.get("wp_content_subdir") or "plugins")
+        baseline_files = baseline_doc.get("original_file_digests")
         live_sha = self.compute_installed_plugin_tree_sha256(dir_name, wp_content_subdir=subdir)
-        if live_sha != expected_sha:
+        if isinstance(baseline_files, dict) and baseline_files:
+            # Runtime cache/log files created by the plugin itself inside its directory are allowed;
+            # every originally shipped source file must remain byte-identical.
+            live_files = self.compute_installed_plugin_file_digests(dir_name, wp_content_subdir=subdir)
+            changed = sorted(
+                rel for rel, expected in baseline_files.items() if live_files.get(rel) != expected
+            )
+            if changed:
+                raise InvariantViolationError(
+                    f"PELANGGARAN KODE ASLI TARGET: file asli di {subdir}/{dir_name!r} berubah: {changed[:5]}. "
+                    "Bukti ditolak!"
+                )
+        elif live_sha != expected_sha:
             raise InvariantViolationError(
                 f"PELANGGARAN KODE ASLI TARGET: isi direktori {subdir}/{dir_name!r} berubah! "
                 f"(expected={expected_sha}, actual={live_sha}). Bukti ditolak!"
