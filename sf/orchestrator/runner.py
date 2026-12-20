@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sys
+import uuid
 from typing import Any
 
 from ..adapters.detector import WordPressEcosystemDetector
@@ -125,7 +127,7 @@ class PipelineRunResult:
 class CampaignRunResult:
     """Autonomous multi-plugin Wordfence Bug Bounty campaign execution summary."""
 
-    campaign_status: str  # NOVEL_BUG_CONFIRMED | CAMPAIGN_BUDGET_REACHED | EXHAUSTED_CANDIDATES_NO_HIT
+    campaign_status: str  # NOVEL_BUG_CONFIRMED | CAMPAIGN_BUDGET_REACHED | EXHAUSTED_CANDIDATES_NO_HIT | INCOMPLETE_TARGETS_PENDING | LAB_NOT_READY
     plugins_audited: int
     total_tokens_spent: int
     winning_plugin_slug: str | None
@@ -133,6 +135,9 @@ class CampaignRunResult:
     novel_confirmed_findings: list[dict[str, Any]]
     winning_dossiers: list[dict[str, Any]]
     plugin_runs: list[dict[str, Any]]
+    campaign_id: str = ""
+    state_path: str = ""
+    incomplete_targets: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,6 +150,9 @@ class CampaignRunResult:
             "novel_confirmed_findings": list(self.novel_confirmed_findings),
             "winning_dossiers": list(self.winning_dossiers),
             "plugin_runs": list(self.plugin_runs),
+            "campaign_id": self.campaign_id,
+            "state_path": self.state_path,
+            "incomplete_targets": list(self.incomplete_targets or []),
         }
 
 
@@ -1055,6 +1063,7 @@ class SwampFenceOrchestrator:
                 hyp_doc,
                 severity_rating=dos.cvss.rating,
                 patch_diff=post_patch_report,
+                sibling_hypotheses=confirmed,
             )
             novelty_records.append(nov.to_dict())
             if nov.public_disclosure_status == "PUBLIC_ADVISORY_EXISTS":
@@ -1096,6 +1105,8 @@ class SwampFenceOrchestrator:
         min_duration_minutes: int | None = None,
         max_duration_minutes: int | None = None,
         live_stream: bool = True,
+        retry_incomplete: int = 1,
+        auto_preflight: bool = True,
     ) -> CampaignRunResult:
         """
         Autonomous Wordfence Bug Bounty loop (Step 1 -> Step 6):
@@ -1117,33 +1128,107 @@ class SwampFenceOrchestrator:
             )
             targets_queue = [c.slug for c in candidates[: max(1, int(max_plugins))]]
 
+        campaign_id = f"campaign_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+        state_dir = self.lab_config.repo_root / "engagements" / "_campaigns"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_path = state_dir / f"{campaign_id}.json"
         campaign_tokens = 0
         plugin_runs: list[dict[str, Any]] = []
+        incomplete_targets: list[dict[str, Any]] = []
         winning_slug: str | None = None
         winning_ver: str | None = None
         novel_hits: list[dict[str, Any]] = []
         winning_dossiers: list[dict[str, Any]] = []
         campaign_status = "EXHAUSTED_CANDIDATES_NO_HIT"
 
+        if verify_in_lab and auto_preflight and hasattr(self.lab, "ensure_lab_ready"):
+            try:
+                self.lab.ensure_lab_ready()  # type: ignore[attr-defined]
+            except SwampFenceError as exc:
+                campaign_status = "LAB_NOT_READY"
+                payload = {
+                    "campaign_id": campaign_id,
+                    "campaign_status": campaign_status,
+                    "error": str(exc),
+                    "plugins_audited": 0,
+                    "plugin_runs": [],
+                }
+                state_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                return CampaignRunResult(
+                    campaign_status=campaign_status,
+                    plugins_audited=0,
+                    total_tokens_spent=0,
+                    winning_plugin_slug=None,
+                    winning_plugin_version=None,
+                    novel_confirmed_findings=[],
+                    winning_dossiers=[],
+                    plugin_runs=[],
+                    campaign_id=campaign_id,
+                    state_path=str(state_path),
+                    incomplete_targets=[],
+                )
+
+        def persist_state() -> None:
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "campaign_id": campaign_id,
+                        "campaign_status": campaign_status,
+                        "plugins_audited": len(plugin_runs),
+                        "total_tokens_spent": campaign_tokens,
+                        "winning_plugin_slug": winning_slug,
+                        "winning_plugin_version": winning_ver,
+                        "plugin_runs": plugin_runs,
+                        "incomplete_targets": incomplete_targets,
+                        "submission_ready": [
+                            d for d in winning_dossiers if d.get("report_status") == "READY_FOR_HUMAN_REVIEW"
+                        ],
+                        "next_action": (
+                            "review_submission_dossiers"
+                            if any(d.get("report_status") == "READY_FOR_HUMAN_REVIEW" for d in winning_dossiers)
+                            else ("rerun_incomplete_targets" if incomplete_targets else "continue_queue")
+                        ),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        persist_state()
+
         for target_item in targets_queue:
             if campaign_tokens >= max_campaign_tokens:
                 campaign_status = "CAMPAIGN_BUDGET_REACHED"
                 break
 
+            attempts: list[PipelineRunResult] = []
             try:
-                run_res = self.run_target(
-                    target_item,
-                    mode="bounty_hunt",
-                    verify_in_lab=verify_in_lab,
-                    enable_skeptic=True,
-                    enable_patch_diff=True,
-                    blind_discovery_mode=True,
-                    use_llm_cache=use_llm_cache,
-                    depth=depth,
-                    min_duration_minutes=min_duration_minutes,
-                    max_duration_minutes=max_duration_minutes,
-                    live_stream=live_stream,
-                )
+                for attempt_no in range(max(0, int(retry_incomplete)) + 1):
+                    run_res = self.run_target(
+                        target_item,
+                        mode="bounty_hunt",
+                        verify_in_lab=verify_in_lab,
+                        enable_skeptic=True,
+                        enable_patch_diff=True,
+                        blind_discovery_mode=True,
+                        # A retry must not replay a stale malformed model response.
+                        use_llm_cache=use_llm_cache if attempt_no == 0 else False,
+                        depth=depth,
+                        min_duration_minutes=min_duration_minutes,
+                        max_duration_minutes=max_duration_minutes,
+                        live_stream=live_stream,
+                    )
+                    attempts.append(run_res)
+                    if not str(run_res.run_status).startswith("INCOMPLETE"):
+                        break
+                    if live_stream:
+                        print(
+                            f"[AUTOPILOT] {target_item}: incomplete attempt {attempt_no + 1}, "
+                            f"retrying cleanly ({retry_incomplete - attempt_no} retries left)",
+                            file=sys.stderr,
+                        )
+                run_res = attempts[-1]
             except SwampFenceError as exc:
                 plugin_runs.append(
                     {
@@ -1158,6 +1243,33 @@ class SwampFenceOrchestrator:
                         "error": str(exc),
                     }
                 )
+                persist_state()
+                continue
+
+            if str(run_res.run_status).startswith("INCOMPLETE"):
+                incomplete = {
+                    "plugin_slug": run_res.plugin_slug,
+                    "plugin_version": run_res.plugin_version,
+                    "run_id": run_res.run_id,
+                    "run_status": run_res.run_status,
+                    "attempts": len(attempts),
+                    "diagnostics": (run_res.summary or {}).get("diagnostics") or {},
+                }
+                incomplete_targets.append(incomplete)
+                plugin_runs.append({
+                    "plugin_slug": run_res.plugin_slug,
+                    "plugin_version": run_res.plugin_version,
+                    "run_id": run_res.run_id,
+                    "run_status": run_res.run_status,
+                    "tokens_used": int((run_res.summary or {}).get("budget_usage", {}).get("tokens_used") or 0),
+                    "confirmed_total": 0,
+                    "novel_confirmed_count": 0,
+                    "outcome": "INCOMPLETE_RETRY_EXHAUSTED",
+                    "attempts": len(attempts),
+                })
+                campaign_tokens += int((run_res.summary or {}).get("budget_usage", {}).get("tokens_used") or 0)
+                campaign_status = "INCOMPLETE_TARGETS_PENDING"
+                persist_state()
                 continue
 
             run_tokens = int((run_res.summary or {}).get("budget_usage", {}).get("tokens_used") or 0)
@@ -1221,6 +1333,7 @@ class SwampFenceOrchestrator:
                     "outcome": outcome_tag,
                 }
             )
+            persist_state()
 
             if eligible_this_plugin:
                 novel_hits.extend(eligible_this_plugin)
@@ -1240,6 +1353,9 @@ class SwampFenceOrchestrator:
                 campaign_status = "GATEWAY_ERROR_PAUSED"
                 break
 
+        if campaign_status == "EXHAUSTED_CANDIDATES_NO_HIT" and incomplete_targets:
+            campaign_status = "INCOMPLETE_TARGETS_PENDING"
+        persist_state()
         return CampaignRunResult(
             campaign_status=campaign_status,
             plugins_audited=len(plugin_runs),
@@ -1249,4 +1365,7 @@ class SwampFenceOrchestrator:
             novel_confirmed_findings=novel_hits,
             winning_dossiers=winning_dossiers,
             plugin_runs=plugin_runs,
+            campaign_id=campaign_id,
+            state_path=str(state_path),
+            incomplete_targets=incomplete_targets,
         )

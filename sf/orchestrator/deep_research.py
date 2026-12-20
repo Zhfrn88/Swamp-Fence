@@ -178,7 +178,9 @@ OUTPUT FORMAT: End your turn with ONE valid JSON object (use `read`/`grep`/`glob
       }
     }
   ],
-  "next_plan": "<next files/subsystems/variants to examine, or EXHAUSTED only after ALL tracks and unread files are thoroughly audited>"
+  "next_plan": "<next files/subsystems/variants to examine, or EXHAUSTED only after ALL tracks and unread files are thoroughly audited>",
+  "next_track": "<optional plugin-specific track id when the code reveals a unique subsystem>",
+  "next_track_focus": "<optional one-sentence focus for that plugin-specific track>"
 }"""
 
 
@@ -726,6 +728,7 @@ class DeepResearchEngine:
         architecture_notes: list[str] = []
         latest_analysis = ""
         pending_lab_feedback: list[dict[str, Any]] = []
+        track_plan: list[tuple[str, str]] = list(RESEARCH_TRACKS)
         track_idx = 0
         empty_rounds = 0
         diagnostics: dict[str, Any] = {
@@ -780,7 +783,7 @@ class DeepResearchEngine:
                 self._emit_live(journal_file, f"[STOP] Max duration {self.config.max_duration_minutes}m reached.")
                 break
 
-            active_track_id, active_track_desc = RESEARCH_TRACKS[min(track_idx, len(RESEARCH_TRACKS) - 1)]
+            active_track_id, active_track_desc = track_plan[min(track_idx, len(track_plan) - 1)]
             priority_unread = [
                 rf
                 for rf in risk_ranked_files
@@ -1426,11 +1429,22 @@ class DeepResearchEngine:
             track_done = str(parsed.get("track_status") or "").upper() == "COMPLETE"
             if track_done and active_track_id not in completed_tracks:
                 completed_tracks.append(active_track_id)
-                if track_idx < len(RESEARCH_TRACKS) - 1:
+                next_track_id = str(parsed.get("next_track") or "").strip()
+                next_track_focus = str(parsed.get("next_track_focus") or "").strip()
+                if next_track_id and next_track_id not in {track_id for track_id, _ in track_plan}:
+                    track_plan.insert(
+                        min(track_idx + 1, len(track_plan)),
+                        (
+                            next_track_id[:80],
+                            next_track_focus[:500]
+                            or "Plugin-specific subsystem surfaced by the investigator. Trace its trust boundary and prove or falsify the lead.",
+                        ),
+                    )
+                if track_idx < len(track_plan) - 1:
                     track_idx += 1
 
             next_plan = str(parsed.get("next_plan") or "").strip().upper()
-            all_tracks_done = len(completed_tracks) >= len(RESEARCH_TRACKS)
+            all_tracks_done = len(completed_tracks) >= len(track_plan)
             elapsed_now_min = (time.monotonic() - started_mono) / 60.0
             coverage_now = len(read_files_seen & php_file_set) / max(1, len(php_file_set))
             high_risk_remaining = [
@@ -1479,7 +1493,7 @@ class DeepResearchEngine:
             if (next_plan == "EXHAUSTED" or all_tracks_done) and (
                 not coverage_met or not all_tracks_done or elapsed_now_min < self.config.min_duration_minutes
             ):
-                if not all_tracks_done and track_idx < len(RESEARCH_TRACKS) - 1:
+                if not all_tracks_done and track_idx < len(track_plan) - 1:
                     track_idx += 1
                 remaining_list = high_risk_remaining[:12] or sorted(php_file_set - read_files_seen)[:12]
                 pending_lab_feedback.append(
@@ -1545,6 +1559,7 @@ class DeepResearchEngine:
                 severity_rating=dos.cvss.rating,
                 patch_diff=post_patch,
                 active_installs=t_installs,
+                sibling_hypotheses=confirmed,
             )
             novelty_records.append(nov.to_dict())
             if nov.public_disclosure_status == "PUBLIC_ADVISORY_EXISTS":

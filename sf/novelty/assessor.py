@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +11,7 @@ from typing import Any
 from ..errors import InvariantViolationError
 from ..intake.patch_diff import PatchDiffReport
 from ..intake.wordfence import WordfenceAdvisoryIndex
+from ..oracle.evaluator import INVARIANT_TO_CWES as _INVARIANT_TO_CWES
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class NoveltyAssessmentResult:
     patch_history_notes: list[str]
     zero_day_claim_guard: str
     assessed_at_utc: str
+    cross_checks: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +50,7 @@ class NoveltyAssessmentResult:
             "patch_history_notes": list(self.patch_history_notes),
             "zero_day_claim_guard": self.zero_day_claim_guard,
             "assessed_at_utc": self.assessed_at_utc,
+            "cross_checks": list(self.cross_checks),
         }
 
 
@@ -91,6 +94,7 @@ class PostFreezeNoveltyAssessor:
         patch_diff: PatchDiffReport | None = None,
         active_installs: int | None = None,
         min_program_installs: int = 1_000,
+        sibling_hypotheses: list[dict[str, Any]] | None = None,
     ) -> NoveltyAssessmentResult:
         """Enrich a frozen hypothesis without ever mutating its underlying discovery or oracle evidence."""
         manifest_sha, tech_validity = self._verify_evidence_frozen(hypothesis_doc)
@@ -103,9 +107,15 @@ class PostFreezeNoveltyAssessor:
 
         exact_advisory_hits: list[dict[str, Any]] = []
         component_advisory_hits: list[dict[str, Any]] = []
+        # The recorded root cause tells us the CWE family of the frozen hypothesis, so a title-substring
+        # collision alone can no longer mark a novel bug as an existing advisory.
+        root_cause_present = bool(str(hypothesis_doc.get("root_cause_summary") or "").strip())
+        inv = str(hypothesis_doc.get("violated_invariant") or hypothesis_doc.get("invariant_class") or "")
+        hyp_cwes: set[int] = set(_INVARIANT_TO_CWES.get(inv, ()))
+        version_known = ver not in ("", "local", "precomputed")
 
         if self.wordfence_index is not None and slug:
-            ver_query = None if ver in ("", "local", "precomputed") else ver
+            ver_query = None if not version_known else ver
             advisories = self.wordfence_index.lookup_plugin(slug, version=ver_query)
             for adv in advisories:
                 title_low = adv.title.lower()
@@ -116,14 +126,50 @@ class PostFreezeNoveltyAssessor:
                     "cwe_id": adv.cwe_id,
                     "cvss_score": adv.cvss_score,
                 }
-                if (len(action_tok) >= 4 and action_tok in title_low) or (
-                    len(reg_file) >= 6 and reg_file in title_low
-                ):
+                # Single-word component tokens shorter than 8 chars ("save", "update", "export") collide with
+                # unrelated advisory titles; with an unknown version every historical advisory is a candidate,
+                # so require a decisive token there.
+                min_tok = 4 if version_known else 8
+                action_hit = len(action_tok) >= min_tok and action_tok in title_low
+                file_hit = len(reg_file) >= 8 and reg_file in title_low
+                if not (action_hit or file_hit):
+                    component_advisory_hits.append(rec)
+                    continue
+                same_cwe = bool(adv.cwe_id) and int(adv.cwe_id) in hyp_cwes
+                if same_cwe or not hyp_cwes or not root_cause_present:
                     exact_advisory_hits.append(rec)
                 else:
+                    # Title token matched but the vulnerability family differs: keep as component context only.
                     component_advisory_hits.append(rec)
 
         patch_notes: list[str] = []
+        cross_checks: list[dict[str, Any]] = []
+        root_fingerprint = hashlib.sha256(
+            "|".join(
+                (
+                    inv.lower().strip(),
+                    action_tok,
+                    reg_file,
+                    " ".join(str(hypothesis_doc.get("root_cause_summary") or "").lower().split()),
+                )
+            ).encode("utf-8")
+        ).hexdigest()[:20]
+        for sibling in sibling_hypotheses or []:
+            sibling_id = str(sibling.get("hypothesis_id") or "")
+            if sibling_id == hyp_id:
+                continue
+            sibling_ep = sibling.get("entrypoint") or {}
+            sibling_inv = str(sibling.get("violated_invariant") or sibling.get("invariant_class") or "").lower().strip()
+            sibling_action = str(sibling_ep.get("action_name") or sibling_ep.get("hook_or_route") or "").lower()
+            sibling_file = Path(str(sibling_ep.get("registered_file") or "")).name.lower()
+            if sibling_inv == inv.lower().strip() and sibling_action == action_tok and sibling_file == reg_file:
+                cross_checks.append(
+                    {
+                        "type": "SAME_ENDPOINT_OR_ROOT_CAUSE_REVIEW",
+                        "related_hypothesis_id": sibling_id,
+                        "guidance": "Merge or explain distinct impact before submission",
+                    }
+                )
         is_sibling_variant = False
         if patch_diff is not None:
             full_reg = str(ep.get("registered_file") or "").replace("\\", "/")
@@ -175,4 +221,5 @@ class PostFreezeNoveltyAssessor:
                 "zero-day status remains unconfirmed until independent vendor triage verification."
             ),
             assessed_at_utc=datetime.now(timezone.utc).isoformat(),
+            cross_checks=[{"type": "ROOT_CAUSE_FINGERPRINT", "value": root_fingerprint}, *cross_checks],
         )
