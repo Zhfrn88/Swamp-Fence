@@ -9,7 +9,7 @@ import shutil
 import sys
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -303,6 +303,22 @@ def bounded_turn_timeout(
     if remaining <= max(10, int(safety_seconds) + 5):
         return None
     return max(5, min(configured, int(remaining) - max(0, int(safety_seconds))))
+
+
+_DEEP_ROUND_REQUIRED_KEYS = frozenset(
+    {"track", "track_status", "analysis_summary", "files_examined", "dismissed_safely", "experiments", "next_plan"}
+)
+
+
+def _valid_deep_round_payload(payload: Any) -> bool:
+    """Accept only the complete round contract, never an arbitrary scratch JSON object."""
+    if not isinstance(payload, dict) or not _DEEP_ROUND_REQUIRED_KEYS.issubset(payload):
+        return False
+    if str(payload.get("track_status") or "").upper() not in {"IN_PROGRESS", "COMPLETE"}:
+        return False
+    if not isinstance(payload.get("analysis_summary"), str) or not isinstance(payload.get("next_plan"), str):
+        return False
+    return all(isinstance(payload.get(key), list) for key in ("files_examined", "dismissed_safely", "experiments"))
 
 
 class DeepResearchEngine:
@@ -716,7 +732,11 @@ class DeepResearchEngine:
             "runtime_verification_requested": bool(verify_in_lab),
             "rounds_attempted": 0,
             "agent_json_rounds": 0,
+            "agent_valid_json_rounds": 0,
             "agent_timeout_checkpoints": 0,
+            "agent_conclusion_attempts": 0,
+            "agent_conclusion_successes": 0,
+            "agent_schema_rejections": 0,
             "lab_probes": 0,
             "lab_violations": 0,
             "eligibility_rejections": 0,
@@ -865,6 +885,14 @@ class DeepResearchEngine:
                 session_file = Path(resp.session_path)
             read_files_seen.update(self._extract_read_files(resp.tool_calls))
 
+            if resp.parsed_json is not None and not _valid_deep_round_payload(resp.parsed_json):
+                diagnostics["agent_schema_rejections"] += 1
+                resp = replace(
+                    resp,
+                    parsed_json=None,
+                    error="Agent output JSON valid secara sintaks tetapi tidak memenuhi schema deep-round.",
+                )
+
             elapsed_before_conclusion = (time.monotonic() - started_mono) / 60.0
             conclusion_timeout = bounded_turn_timeout(
                 elapsed_seconds=elapsed_before_conclusion * 60.0,
@@ -883,6 +911,7 @@ class DeepResearchEngine:
                 # Ask once, tool-free, for the conclusion: the code has already been read, so the work is
                 # converted into a structured result instead of being thrown away.
                 self._emit_live(journal_file, "  [CONCLUSION] turn produced no JSON; requesting a tool-free summary")
+                diagnostics["agent_conclusion_attempts"] += 1
                 conclusion_prompt = json.dumps(
                     {
                         "mission": "CONCLUDE_NOW",
@@ -918,10 +947,18 @@ class DeepResearchEngine:
                 tokens_spent += concl_resp.total_tokens
                 if concl_resp.session_path:
                     session_file = Path(concl_resp.session_path)
-                if concl_resp.parsed_json is not None:
+                if concl_resp.parsed_json is not None and _valid_deep_round_payload(concl_resp.parsed_json):
                     resp = concl_resp
+                    diagnostics["agent_conclusion_successes"] += 1
                     self._emit_live(journal_file, "  [CONCLUSION] recovered a structured result")
                 else:
+                    if concl_resp.parsed_json is not None:
+                        diagnostics["agent_schema_rejections"] += 1
+                        concl_resp = replace(
+                            concl_resp,
+                            parsed_json=None,
+                            error="Conclusion JSON valid secara sintaks tetapi tidak memenuhi schema deep-round.",
+                        )
                     self._emit_live(journal_file, f"  [CONCLUSION] failed: {concl_resp.error}")
 
             # A timed-out tool turn may still have produced useful file reads.
@@ -986,6 +1023,8 @@ class DeepResearchEngine:
             parsed = parsed_round
             assert parsed is not None
             diagnostics["agent_json_rounds"] += 1
+            if resp.parsed_json is not None:
+                diagnostics["agent_valid_json_rounds"] += 1
             round_call = self._record_call(
                 store,
                 run_id=run_id,

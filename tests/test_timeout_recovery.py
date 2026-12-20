@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from sf.orchestrator.deep_research import bounded_turn_timeout
+from sf.orchestrator.deep_research import _valid_deep_round_payload, bounded_turn_timeout
 from sf.orchestrator.omp_bridge import _parse_omp_json_stream_rich
 
 
@@ -55,6 +55,22 @@ class TimeoutRecoveryTests(unittest.TestCase):
                 configured_timeout_seconds=90,
             ),
             90,
+        )
+
+    def test_deep_round_rejects_scratch_json_without_full_contract(self) -> None:
+        self.assertFalse(_valid_deep_round_payload({"track_status": "COMPLETE"}))
+        self.assertTrue(
+            _valid_deep_round_payload(
+                {
+                    "track": "unauth_surface_and_bypass",
+                    "track_status": "IN_PROGRESS",
+                    "analysis_summary": "Read exact file and line evidence.",
+                    "files_examined": ["main.php"],
+                    "dismissed_safely": [],
+                    "experiments": [],
+                    "next_plan": "Read the next controller.",
+                }
+            )
         )
 
 
