@@ -712,6 +712,21 @@ class DeepResearchEngine:
         pending_lab_feedback: list[dict[str, Any]] = []
         track_idx = 0
         empty_rounds = 0
+        diagnostics: dict[str, Any] = {
+            "runtime_verification_requested": bool(verify_in_lab),
+            "rounds_attempted": 0,
+            "agent_json_rounds": 0,
+            "agent_timeout_checkpoints": 0,
+            "lab_probes": 0,
+            "lab_violations": 0,
+            "eligibility_rejections": 0,
+            "formal_hypotheses": 0,
+            "skeptic_approvals": 0,
+            "skeptic_rejections": 0,
+            "oracle_passes": 0,
+            "oracle_rejections": 0,
+            "oracle_errors": 0,
+        }
 
         php_file_set = {f["file"] for f in files_inventory if f["ext"] in (".php", ".inc", ".phtml", ".js")}
         risk_ranked_files = list(atlas.get("priority_file_risk_map") or [])
@@ -729,6 +744,7 @@ class DeepResearchEngine:
                     self._emit_live(journal_file, f"  [THINK] {snippet[:260]}{'...' if len(snippet) > 260 else ''}")
 
         for round_num in range(1, self.config.max_rounds + 1):
+            diagnostics["rounds_attempted"] += 1
             elapsed_min = (time.monotonic() - started_mono) / 60.0
             if tokens_spent >= self.config.max_tokens_per_run or calls_spent >= self.config.max_llm_calls_per_run:
                 final_status = "BUDGET_EXHAUSTED"
@@ -915,6 +931,7 @@ class DeepResearchEngine:
             # without an explicit model proposal and oracle proof.
             parsed_round = resp.parsed_json
             if parsed_round is None and not resp.fatal_gateway_error and resp.tool_calls:
+                diagnostics["agent_timeout_checkpoints"] += 1
                 recovered_files = self._extract_read_files(resp.tool_calls)
                 parsed_round = {
                     "track": active_track_id,
@@ -968,6 +985,7 @@ class DeepResearchEngine:
 
             parsed = parsed_round
             assert parsed is not None
+            diagnostics["agent_json_rounds"] += 1
             round_call = self._record_call(
                 store,
                 run_id=run_id,
@@ -1077,6 +1095,9 @@ class DeepResearchEngine:
                         "signals": obs["signals"],
                     }
                 )
+                diagnostics["lab_probes"] += 1
+                if obs["violated"]:
+                    diagnostics["lab_violations"] += 1
                 self._emit_live(
                     journal_file,
                     f"  [LAB OBS] {lead_id}: HTTP {obs['http_probe']['status_code']} | "
@@ -1131,6 +1152,7 @@ class DeepResearchEngine:
                     holiday_slowdown=self._is_holiday_slowdown(),
                 )
                 if not elig_pre.eligible:
+                    diagnostics["eligibility_rejections"] += 1
                     self._emit_live(
                         journal_file,
                         f"  [ELIGIBILITY REJECT] {lead_id} ({elig_pre.rejection_code}): {elig_pre.reasons}",
@@ -1184,6 +1206,7 @@ class DeepResearchEngine:
                     analyst_model=self.analyst_model,
                     initial_status=STATUS_PENDING,
                 )
+                diagnostics["formal_hypotheses"] += 1
 
                 active_spec = vspec_obj
                 if enable_skeptic:
@@ -1293,6 +1316,7 @@ class DeepResearchEngine:
                     )
                     self._emit_live(journal_file, f"  [SKEPTIC] {hyp_id}: {sk_dec.decision} ({sk_dec.reasons[:1]})")
                     if sk_dec.decision != "APPROVE_FOR_ORACLE":
+                        diagnostics["skeptic_rejections"] += 1
                         pending_lab_feedback.append(
                             {
                                 "lead_id": lead_id,
@@ -1301,6 +1325,7 @@ class DeepResearchEngine:
                             }
                         )
                         continue
+                    diagnostics["skeptic_approvals"] += 1
                     if sk_dec.refined_spec is not None:
                         active_spec = sk_dec.refined_spec
 
@@ -1309,11 +1334,13 @@ class DeepResearchEngine:
                 try:
                     oracle_res = self.oracle.verify(active_spec, evidence_root=store.evidence_dir)
                 except (SwampFenceError, ValueError) as exc:
+                    diagnostics["oracle_errors"] += 1
                     store.record_non_confirmed_outcome(hyp_id, status=STATUS_ERROR, reason=str(exc))
                     self._emit_live(journal_file, f"  [ORACLE ERROR] {hyp_id}: {exc}")
                     continue
 
                 if oracle_res.passed:
+                    diagnostics["oracle_passes"] += 1
                     tmeta = load_target_meta(store.engagement_dir)
                     t_installs = int(tmeta["active_installs"]) if tmeta.get("active_installs") is not None else None
                     t_closed = bool(tmeta.get("is_closed"))
@@ -1348,6 +1375,7 @@ class DeepResearchEngine:
                         f"ManifestSHA={oracle_res.manifest_sha256[:12]}",
                     )
                 else:
+                    diagnostics["oracle_rejections"] += 1
                     fail_st = STATUS_INCONSISTENT if oracle_res.verdict == "INCONSISTENT_REPLAY" else STATUS_SAFE_OR_BLOCKED
                     store.record_non_confirmed_outcome(hyp_id, status=fail_st, oracle_result=oracle_res)
                     self._emit_live(journal_file, f"  [ORACLE REJECT] {hyp_id}: {oracle_res.verdict}")
@@ -1439,7 +1467,6 @@ class DeepResearchEngine:
                 last_analysis=latest_analysis,
             )
 
-        store.finish_run(run_id, status=final_status)
         summary_md_path = self._write_summary_brief(
             store,
             run_id=run_id,
@@ -1491,6 +1518,30 @@ class DeepResearchEngine:
                 )
             dossiers.append(dos.to_dict())
 
+        if diagnostics["lab_probes"] == 0:
+            zero_reason = "NO_LAB_PROBES"
+        elif diagnostics["lab_violations"] == 0:
+            zero_reason = "NO_PROVABLE_VIOLATION"
+        elif diagnostics["formal_hypotheses"] == 0 and diagnostics["eligibility_rejections"]:
+            zero_reason = "ALL_VIOLATIONS_REJECTED_BY_ELIGIBILITY"
+        elif diagnostics["formal_hypotheses"] and diagnostics["skeptic_approvals"] == 0:
+            zero_reason = "ALL_HYPOTHESES_REJECTED_OR_FAILED_SKEPTIC"
+        elif diagnostics["oracle_rejections"] or diagnostics["oracle_errors"]:
+            zero_reason = "ORACLE_DID_NOT_CONFIRM"
+        else:
+            zero_reason = "NO_CONFIRMED_FINDING"
+        diagnostics["zero_finding_reason"] = zero_reason
+        if verify_in_lab and diagnostics["lab_probes"] == 0:
+            final_status = "INCOMPLETE_NO_LAB_PROBES"
+        diagnostics_path = store.traces_dir / "run_diagnostics.json"
+        diagnostics_path.write_text(json.dumps(diagnostics, indent=2, ensure_ascii=False), encoding="utf-8")
+        store.finish_run(run_id, status=final_status)
+        run_summary = store.summary(run_id)
+        run_summary["diagnostics"] = diagnostics
+        runtime_file = self.repo_root / "lab" / "runtime" / f"plugin_integrity_{resolved_slug}.json"
+        if runtime_file.is_file():
+            run_summary["lab_runtime_integrity"] = json.loads(runtime_file.read_text(encoding="utf-8"))
+
         return {
             "run_id": run_id,
             "project_slug": store.engagement_dir.name,
@@ -1500,7 +1551,7 @@ class DeepResearchEngine:
             "confirmed_findings": store.list_hypotheses(run_id=run_id, status=STATUS_CONFIRMED),
             "dossiers": dossiers,
             "post_freeze_novelty": novelty_records,
-            "summary": store.summary(run_id),
+            "summary": run_summary,
             "session_path": str(session_file or ""),
             "journal_path": str(journal_file),
             "summary_path": str(summary_md_path),

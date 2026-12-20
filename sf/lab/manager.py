@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from ..errors import InvariantViolationError, LabError, ResetFailedError
 from .config import LabConfig
 
 _VALID_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_PLUGIN_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _ALLOWED_CONTAINER_SCRIPTS = frozenset({"bootstrap_wp.sh", "snapshot_lab.sh", "reset_lab.sh"})
 
 
@@ -111,6 +114,28 @@ class DockerLabManager:
         proc = self._run_cmd(argv, timeout=timeout, check=True)
         return proc.stdout.strip()
 
+    @staticmethod
+    def _parse_json_array_output(raw: str) -> list[dict[str, Any]]:
+        """Parse WP-CLI JSON even when a warning or notice precedes the payload."""
+        text = (raw or "").lstrip("\ufeff \t\r\n")
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+            return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            # WP-CLI extensions occasionally print a warning before JSON. Find
+            # the first array and decode only that value rather than silently
+            # converting a failed list operation into an empty install result.
+            start = text.find("[")
+            if start < 0:
+                return []
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+            except json.JSONDecodeError:
+                return []
+            return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
     def doctor(self) -> dict[str, Any]:
         """Verify host Docker readiness, compose syntax, MU-plugin presence, and lab status."""
         report: dict[str, Any] = {
@@ -156,6 +181,193 @@ class DockerLabManager:
             )
 
         return report
+
+    @staticmethod
+    def _locate_docker_desktop_exe() -> str | None:
+        """Locate the Docker Desktop executable on Windows or macOS hosts without hardcoding one user path."""
+        env_override = os.environ.get("DOCKER_DESKTOP_BIN", "").strip()
+        if env_override and Path(env_override).is_file():
+            return env_override
+
+        if sys.platform == "win32":
+            candidates = [
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "Docker Desktop.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                / "Docker"
+                / "Docker"
+                / "Docker Desktop.exe",
+                Path(os.environ.get("LocalAppData", "")) / "Docker" / "Docker Desktop.exe",
+            ]
+            for cand in candidates:
+                if str(cand) and cand.is_file():
+                    return str(cand)
+            which_exe = shutil.which("Docker Desktop.exe")
+            if which_exe and Path(which_exe).is_file():
+                return which_exe
+            return None
+
+        if sys.platform == "darwin":
+            mac_app = Path("/Applications/Docker.app")
+            if mac_app.exists():
+                return str(mac_app)
+
+        return None
+
+    def wp_image_exists(self, image_tag: str = "swamp-fence/wp-lab:0.1.0") -> bool:
+        """Return True if the Swamp Fence WordPress Docker image already exists locally."""
+        proc = self._run_cmd(["docker", "image", "inspect", image_tag], timeout=15, check=False)
+        return proc.returncode == 0
+
+    def _launch_docker_backend(self) -> bool:
+        """Start Docker Desktop or the host Docker service detached if stopped; return True if launched."""
+        if sys.platform == "win32":
+            desktop_exe = self._locate_docker_desktop_exe()
+            if not desktop_exe:
+                raise LabError(
+                    "Docker Engine belum berjalan dan Docker Desktop.exe tidak ditemukan. "
+                    "Nyalakan Docker Desktop secara manual atau set DOCKER_DESKTOP_BIN."
+                )
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            try:
+                subprocess.Popen(
+                    [desktop_exe],
+                    cwd=str(Path(desktop_exe).parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                    shell=False,
+                )
+                return True
+            except OSError as exc:
+                raise LabError(f"Gagal menjalankan Docker Desktop ({desktop_exe}): {exc}") from exc
+
+        if sys.platform == "darwin":
+            desktop_app = self._locate_docker_desktop_exe()
+            if not desktop_app:
+                raise LabError("Docker Engine belum berjalan dan /Applications/Docker.app tidak ditemukan.")
+            try:
+                subprocess.Popen(
+                    ["open", "-a", desktop_app],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    shell=False,
+                )
+                return True
+            except OSError as exc:
+                raise LabError(f"Gagal menjalankan Docker Desktop.app: {exc}") from exc
+
+        for cmd in (["systemctl", "--user", "start", "docker-desktop"], ["systemctl", "start", "docker"]):
+            if shutil.which(cmd[0]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False, shell=False)
+                if res.returncode == 0:
+                    return True
+        return False
+
+    def ensure_docker_running(
+        self,
+        *,
+        timeout_sec: int = 180,
+        poll_interval_sec: float = 2.0,
+        launch_if_stopped: bool = True,
+    ) -> dict[str, Any]:
+        """Ensure Docker Engine is responding; launch Docker Desktop automatically if stopped and wait."""
+        doc = self.doctor()
+        if not doc.get("docker_cli_available"):
+            raise LabError("Docker CLI tidak ditemukan di PATH. Pasang Docker Desktop terlebih dahulu.")
+        if not doc.get("compose_config_valid"):
+            raise LabError("Konfigurasi lab/docker-compose.yml tidak valid.")
+        if doc.get("docker_daemon_running"):
+            info_proc = self._run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=15, check=False)
+            return {
+                "ok": True,
+                "already_running": True,
+                "started_desktop": False,
+                "waited_sec": 0.0,
+                "server_version": info_proc.stdout.strip(),
+            }
+
+        started_desktop = self._launch_docker_backend() if launch_if_stopped else False
+
+        deadline = time.monotonic() + max(5, int(timeout_sec))
+        start_ts = time.monotonic()
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                info_proc = self._run_cmd(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    timeout=20,
+                    check=False,
+                )
+                if info_proc.returncode == 0:
+                    return {
+                        "ok": True,
+                        "already_running": False,
+                        "started_desktop": started_desktop,
+                        "waited_sec": round(time.monotonic() - start_ts, 2),
+                        "server_version": info_proc.stdout.strip(),
+                    }
+                last_err = (info_proc.stderr or info_proc.stdout or "").strip()[:240]
+            except LabError as exc:
+                # Slow `docker info` timeouts while Docker Desktop finishes WSL2 startup are expected; keep polling
+                last_err = str(exc)[:240]
+            time.sleep(max(0.5, float(poll_interval_sec)))
+
+        raise LabError(
+            f"Docker daemon belum siap setelah menunggu {timeout_sec}s "
+            f"(started_desktop={started_desktop}, detail={last_err!r})."
+        )
+
+    def ensure_lab_ready(
+        self,
+        *,
+        rebuild: bool = False,
+        verify_isolation: bool = False,
+        docker_timeout_sec: int = 180,
+    ) -> dict[str, Any]:
+        """Bring Docker Engine and the isolated WordPress + MariaDB lab cleanly to ready state."""
+        docker_res = self.ensure_docker_running(timeout_sec=docker_timeout_sec)
+        doc = self.doctor()
+
+        already_up = (
+            bool(doc.get("containers_running"))
+            and bool(doc.get("env_initialized"))
+            and bool(doc.get("actors_bootstrapped"))
+            and not rebuild
+        )
+        lab_res: dict[str, Any] = {}
+        if already_up:
+            try:
+                self.config.load_actors()
+                self.wp_cli("option", "get", "siteurl", timeout=20)
+                lab_res = {
+                    "ok": True,
+                    "already_running": True,
+                    "base_url": self.config.base_url,
+                }
+            except LabError:
+                already_up = False
+
+        if not already_up:
+            # Skip full Dockerfile rebuild if image already exists unless rebuild=True
+            need_build = bool(rebuild or not self.wp_image_exists())
+            lab_res = self.init_lab(build=need_build)
+
+        iso_res: dict[str, Any] | None = None
+        if verify_isolation:
+            iso_res = self.verify_container_isolation()
+
+        return {
+            "ok": True,
+            "docker": docker_res,
+            "lab_init": lab_res,
+            "isolation": iso_res,
+        }
 
     def verify_container_isolation(self, *, probe_image: str = "alpine:3.20") -> dict[str, Any]:
         """P0-A Readiness Gate: run an isolated container verifying network block, resource limits, & no-new-privileges."""
@@ -345,6 +557,88 @@ class DockerLabManager:
         kind = "themes" if (is_theme and not has_plugin_header) else "plugins"
         return dir_name, kind
 
+    @staticmethod
+    def _inspect_archive_required_plugins(zip_path: Path) -> list[str]:
+        """Read WordPress ``Requires Plugins`` headers from the archive's root PHP files.
+
+        WordPress plugin dependencies are declared as comma-separated slugs in the
+        main plugin header. Treat malformed declarations as a runtime error instead
+        of silently auditing a partially-loaded target.
+        """
+        required: list[str] = []
+        header_re = re.compile(r"^\s*\*?\s*Requires Plugins\s*:\s*(.*?)\s*$", re.IGNORECASE)
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for info in zf.infolist():
+                    norm = info.filename.replace("\\", "/").strip("/")
+                    if not norm or not norm.lower().endswith(".php") or norm.count("/") > 1:
+                        continue
+                    try:
+                        head = zf.read(info)[:8192].decode("utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    for line in head.splitlines():
+                        match = header_re.match(line)
+                        if not match:
+                            continue
+                        raw_value = match.group(1).split("*/", 1)[0].strip(" *\t\r\n")
+                        for raw_slug in raw_value.split(","):
+                            dep = raw_slug.strip().lower()
+                            if not dep:
+                                continue
+                            if "/" in dep:
+                                dep = dep.split("/", 1)[0]
+                            if not _PLUGIN_SLUG_RE.fullmatch(dep):
+                                raise LabError(
+                                    f"Deklarasi Requires Plugins tidak valid di {norm!r}: {raw_slug.strip()!r}"
+                                )
+                            if dep not in required:
+                                required.append(dep)
+        except zipfile.BadZipFile as exc:
+            raise LabError(f"Arsip plugin rusak sehingga dependency tidak bisa diverifikasi: {zip_path}") from exc
+        return required
+
+    @staticmethod
+    def _dependency_runtime_status(
+        required_plugins: list[str],
+        plugin_rows: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return dependency statuses and whether every declared dependency is loaded."""
+        statuses: list[dict[str, Any]] = []
+        loaded_statuses = {"active", "active-network", "must-use"}
+        for dep in required_plugins:
+            dep_norm = dep.strip().lower()
+            row = next(
+                (
+                    candidate
+                    for candidate in plugin_rows
+                    if str(candidate.get("name") or "").strip().lower() == dep_norm
+                    or str(candidate.get("name") or "").strip().lower().split("/", 1)[0] == dep_norm
+                ),
+                None,
+            )
+            status = str(row.get("status") or "missing").strip().lower() if row else "missing"
+            statuses.append({"slug": dep_norm, "status": status, "runtime_loaded": status in loaded_statuses})
+        return statuses, all(item["runtime_loaded"] for item in statuses)
+
+    def _list_runtime_plugins(self, *, skip_target: str | None = None) -> list[dict[str, Any]]:
+        """List plugins while recovering from target-induced warnings or bootstrap fatals."""
+        args = ["plugin", "list", "--format=json"]
+        try:
+            raw = self.wp_cli(*args, timeout=30)
+        except LabError:
+            raw = ""
+        rows = self._parse_json_array_output(raw)
+        if rows:
+            return rows
+
+        skip_arg = f"--skip-plugins={skip_target}" if skip_target else "--skip-plugins"
+        try:
+            fallback_raw = self.wp_cli(skip_arg, *args, timeout=30)
+        except LabError:
+            return []
+        return self._parse_json_array_output(fallback_raw)
+
     def install_plugin(
         self,
         source: Path | str,
@@ -355,11 +649,23 @@ class DockerLabManager:
         reset_core_first: bool = True,
     ) -> dict[str, Any]:
         """Reset to clean core_baseline, install target plugin/theme into lab, and save `active` snapshot."""
+        runtime_readiness = self.ensure_lab_ready()
         if reset_core_first:
             self.reset("core_baseline", clear_traces=True)
 
         resolved_slug, staged_zip = self._stage_plugin_archive(Path(source), slug_hint=slug)
         installed_dir_name, wp_content_subdir = self._inspect_archive_layout(staged_zip, resolved_slug)
+        required_plugins = (
+            self._inspect_archive_required_plugins(staged_zip) if wp_content_subdir == "plugins" else []
+        )
+        if required_plugins:
+            preflight_rows = self._list_runtime_plugins()
+            preflight_statuses, preflight_ok = self._dependency_runtime_status(required_plugins, preflight_rows)
+            if not preflight_ok:
+                raise LabError(
+                    f"Target {resolved_slug!r} mendeklarasikan dependency plugin yang belum aktif. "
+                    f"Runtime diblokir sebelum audit: {preflight_statuses}"
+                )
         container_zip = f"/sf-staging/{staged_zip.name}"
 
         wp_subcmd = "theme" if wp_content_subdir == "themes" else "plugin"
@@ -383,9 +689,37 @@ class DockerLabManager:
             check=True,
         )
 
+        if wp_subcmd == "plugin":
+            plugins = self._list_runtime_plugins(skip_target=installed_dir_name)
+        else:
+            list_raw = self.wp_cli(wp_subcmd, "list", "--format=json", timeout=30)
+            plugins = self._parse_json_array_output(list_raw)
+            if not plugins:
+                fallback_raw = self.wp_cli("--skip-plugins", wp_subcmd, "list", "--format=json", timeout=30)
+                plugins = self._parse_json_array_output(fallback_raw)
+
+        target_rows = [
+            row for row in plugins
+            if str(row.get("name") or "").strip() == installed_dir_name
+        ]
+        if not target_rows:
+            raise LabError(
+                f"Target {wp_content_subdir}/{installed_dir_name!r} tidak muncul di `wp {wp_subcmd} list`. "
+                "Lab tidak dipercaya untuk oracle karena instalasi target tidak terverifikasi."
+            )
+        if activate and str(target_rows[0].get("status") or "").lower() != "active":
+            raise LabError(
+                f"Target {wp_content_subdir}/{installed_dir_name!r} terpasang tetapi tidak aktif "
+                f"(status={target_rows[0].get('status')!r})."
+            )
+        dependency_statuses, dependency_runtime_verified = self._dependency_runtime_status(required_plugins, plugins)
+        if required_plugins and not dependency_runtime_verified:
+            raise LabError(
+                f"Target {resolved_slug!r} terpasang tetapi dependency runtime tidak lengkap. "
+                f"Audit diblokir: {dependency_statuses}"
+            )
+
         snap_info = self.snapshot("active") if snapshot_as_active else None
-        list_raw = self.wp_cli(wp_subcmd, "list", "--format=json", timeout=30)
-        plugins = json.loads(list_raw) if list_raw else []
 
         # Record immutable cryptographic tree SHA-256 of the installed vanilla target (Zero-Modification Proof)
         archive_sha256 = hashlib.sha256(staged_zip.read_bytes()).hexdigest()
@@ -415,7 +749,13 @@ class DockerLabManager:
             "baseline_plugin_tree_sha256": tree_sha256,
             "activated": activate,
             "active_snapshot": snap_info,
+            "runtime_readiness": runtime_readiness,
             "installed_plugins": plugins,
+            "target_runtime_verified": True,
+            "target_status": str(target_rows[0].get("status") or ""),
+            "required_plugins": required_plugins,
+            "dependency_statuses": dependency_statuses,
+            "dependency_runtime_verified": dependency_runtime_verified,
         }
 
     def compute_installed_plugin_tree_sha256(
