@@ -908,7 +908,29 @@ class DeepResearchEngine:
                 else:
                     self._emit_live(journal_file, f"  [CONCLUSION] failed: {concl_resp.error}")
 
-            if resp.fatal_gateway_error or resp.parsed_json is None:
+            # A timed-out tool turn may still have produced useful file reads.
+            # Keep the session moving with a neutral structured checkpoint
+            # instead of spending every remaining round on JSON retries.  No
+            # experiment is synthesized here, so this cannot create a finding
+            # without an explicit model proposal and oracle proof.
+            parsed_round = resp.parsed_json
+            if parsed_round is None and not resp.fatal_gateway_error and resp.tool_calls:
+                recovered_files = self._extract_read_files(resp.tool_calls)
+                parsed_round = {
+                    "track": active_track_id,
+                    "track_status": "IN_PROGRESS",
+                    "analysis_summary": (
+                        f"Agent turn timed out after partial exploration. Preserved {len(recovered_files)} "
+                        "read-file traces for the next round."
+                    ),
+                    "files_examined": sorted(recovered_files),
+                    "dismissed_safely": [],
+                    "experiments": [],
+                    "next_plan": "Continue from the preserved session and emit a compact JSON result after the next bounded tool slice.",
+                }
+                self._emit_live(journal_file, "  [RECOVERED] preserved partial tool trace as an IN_PROGRESS checkpoint")
+
+            if resp.fatal_gateway_error or parsed_round is None:
                 self._record_call(
                     store,
                     run_id=run_id,
@@ -944,7 +966,8 @@ class DeepResearchEngine:
                 continue
             empty_rounds = 0
 
-            parsed = resp.parsed_json
+            parsed = parsed_round
+            assert parsed is not None
             round_call = self._record_call(
                 store,
                 run_id=run_id,
