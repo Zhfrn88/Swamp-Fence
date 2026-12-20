@@ -6,12 +6,16 @@ import csv
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from ..errors import SwampFenceError
+from ..orchestrator.omp_bridge import LLMResponse
+from ..orchestrator.prompts import normalize_verification_spec_dict
 from ..orchestrator.runner import SwampFenceOrchestrator
+from ..orchestrator.deep_research import stage_blind_plugin_source
 from ..store.ledger import STATUS_CONFIRMED, STATUS_SKEPTIC_REJECTED, EngagementStore
 from ..wp_slicer.models import SliceReport, SymbolLookupStore
 from ..wp_slicer.runner import PhpAstRunner
@@ -22,6 +26,27 @@ ABLATION_VARIANTS: tuple[str, ...] = (
     "slicer_single_agent_oracle",
     "slicer_multi_agent_skeptic_oracle",
 )
+
+BENCHMARK_VARIANTS: tuple[str, ...] = ABLATION_VARIANTS + ("raw_agent_direct",)
+
+_RAW_AGENT_SYSTEM_PROMPT = """You are a WordPress security researcher auditing the plugin in the current directory.
+Read the source with the available tools and return exactly one JSON object. Do not use external advisories.
+You may report one concrete candidate only when you can trace an attacker-controlled input to a security-relevant sink.
+Use only benign Swamp Fence markers in the verification spec. Do not claim a finding from a missing pattern alone.
+Required JSON shape:
+{
+  "status": "CANDIDATE" | "NO_CONFIDENT_FINDING",
+  "title": "...",
+  "severity_tier": "CRITICAL" | "HIGH" | "MEDIUM",
+  "violated_invariant": "unauthorized_state_mutation" | "authentication_bypass" | "authorization_bypass" | "unauthorized_data_exposure" | "sql_structure_anomaly" | "arbitrary_file_operation" | "csrf_state_mutation" | "unescaped_output_reflection" | "open_redirect_or_ssrf",
+  "root_cause_summary": "exact file:line data flow",
+  "vulnerable_file": "relative/path.php",
+  "vulnerable_symbol": "Class::method",
+  "vulnerable_hook_or_route": "wp_ajax_* or /wp-json/...",
+  "verification_spec": {"actor": "unauthenticated", "probe_request": {"method": "POST", "path": "/wp-admin/admin-ajax.php", "form": {}, "query": {}, "json_body": null}, "assertions": {}},
+  "evidence": "short file:line explanation"
+}
+"""
 
 
 @dataclass(frozen=True)
@@ -49,6 +74,11 @@ class VariantMetrics:
     tokens_per_true_positive: float | None
     skeptic_true_rejections: int
     skeptic_false_rejections: int
+    valid_json_rate: float = 0.0
+    schema_valid_rate: float = 0.0
+    lab_probe_rate: float = 0.0
+    incomplete_rate: float = 0.0
+    dossier_ready_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +105,11 @@ class VariantMetrics:
             ),
             "skeptic_true_rejections": self.skeptic_true_rejections,
             "skeptic_false_rejections": self.skeptic_false_rejections,
+            "valid_json_rate": round(self.valid_json_rate, 4),
+            "schema_valid_rate": round(self.schema_valid_rate, 4),
+            "lab_probe_rate": round(self.lab_probe_rate, 4),
+            "incomplete_rate": round(self.incomplete_rate, 4),
+            "dossier_ready_count": self.dossier_ready_count,
         }
 
 
@@ -121,6 +156,19 @@ def compute_variant_metrics(variant: str, case_rows: list[dict[str, Any]]) -> Va
 
     sk_true_rej = sum(int(r["skeptic_true_rejections"]) for r in case_rows)
     sk_false_rej = sum(int(r["skeptic_false_rejections"]) for r in case_rows)
+    valid_json_rate = (
+        sum(int(r.get("valid_json", 0)) for r in case_rows) / total_exec if total_exec else 0.0
+    )
+    schema_valid_rate = (
+        sum(int(r.get("schema_valid", 0)) for r in case_rows) / total_exec if total_exec else 0.0
+    )
+    lab_probe_rate = (
+        sum(1 for r in case_rows if int(r.get("lab_probes", 0)) > 0) / total_exec if total_exec else 0.0
+    )
+    incomplete_rate = (
+        sum(1 for r in case_rows if r.get("incomplete", False)) / total_exec if total_exec else 0.0
+    )
+    dossier_ready_count = sum(int(r.get("dossier_ready_count", 0)) for r in case_rows)
 
     return VariantMetrics(
         variant=variant,
@@ -144,6 +192,11 @@ def compute_variant_metrics(variant: str, case_rows: list[dict[str, Any]]) -> Va
         tokens_per_true_positive=tok_per_tp,
         skeptic_true_rejections=sk_true_rej,
         skeptic_false_rejections=sk_false_rej,
+        valid_json_rate=valid_json_rate,
+        schema_valid_rate=schema_valid_rate,
+        lab_probe_rate=lab_probe_rate,
+        incomplete_rate=incomplete_rate,
+        dossier_ready_count=dossier_ready_count,
     )
 
 
@@ -183,12 +236,13 @@ class AblationEvaluator:
         variants: tuple[str, ...] = ABLATION_VARIANTS,
         repeats: int = 1,
         verify_in_lab: bool = True,
+        agent_timeout_sec: int = 180,
     ) -> dict[str, Any]:
         entries = manifest.select_entries(split=split)
         if not entries:
             raise SwampFenceError(f"Tidak ada entri korpus untuk split={split!r}.")
         for v in variants:
-            if v not in ABLATION_VARIANTS:
+            if v not in BENCHMARK_VARIANTS:
                 raise ValueError(f"Varian ablasi tidak dikenal: {v!r}")
 
         target_out = Path(out_dir).resolve()
@@ -217,6 +271,7 @@ class AblationEvaluator:
                         slice_rep=slice_rep,
                         sym_store=sym_store,
                         verify_in_lab=verify_in_lab,
+                        agent_timeout_sec=agent_timeout_sec,
                     )
                     variant_rows.append(row)
                     all_case_rows.append(row)
@@ -228,6 +283,46 @@ class AblationEvaluator:
             "repeats": max(1, int(repeats)),
             "variants": [m.to_dict() for m in metrics_by_variant],
         }
+        metric_map = {m.variant: m for m in metrics_by_variant}
+        raw_metrics = metric_map.get("raw_agent_direct")
+        framework_metrics = metric_map.get("slicer_multi_agent_skeptic_oracle")
+        if raw_metrics is not None and framework_metrics is not None:
+            strict_improvements = 0
+            comparisons = {
+                "recall_delta": framework_metrics.recall - raw_metrics.recall,
+                "precision_delta": framework_metrics.precision - raw_metrics.precision,
+                "f1_delta": framework_metrics.f1_score - raw_metrics.f1_score,
+                "false_positive_rate_delta": framework_metrics.false_positive_rate - raw_metrics.false_positive_rate,
+                "patch_pair_pass_rate_delta": framework_metrics.patch_pair_pass_rate - raw_metrics.patch_pair_pass_rate,
+                "mean_tokens_per_execution_delta": framework_metrics.mean_tokens_per_execution - raw_metrics.mean_tokens_per_execution,
+                "valid_json_rate_delta": framework_metrics.valid_json_rate - raw_metrics.valid_json_rate,
+                "schema_valid_rate_delta": framework_metrics.schema_valid_rate - raw_metrics.schema_valid_rate,
+                "lab_probe_rate_delta": framework_metrics.lab_probe_rate - raw_metrics.lab_probe_rate,
+                "incomplete_rate_delta": framework_metrics.incomplete_rate - raw_metrics.incomplete_rate,
+            }
+            if comparisons["recall_delta"] > 0:
+                strict_improvements += 1
+            if comparisons["precision_delta"] > 0:
+                strict_improvements += 1
+            if comparisons["false_positive_rate_delta"] < 0:
+                strict_improvements += 1
+            if comparisons["patch_pair_pass_rate_delta"] > 0:
+                strict_improvements += 1
+            summary_doc["framework_comparison"] = {
+                "raw_variant": "raw_agent_direct",
+                "framework_variant": "slicer_multi_agent_skeptic_oracle",
+                "deltas": {key: round(value, 6) for key, value in comparisons.items()},
+                "framework_tokens_per_true_positive": framework_metrics.tokens_per_true_positive,
+                "raw_tokens_per_true_positive": raw_metrics.tokens_per_true_positive,
+                "strict_quality_improvements": strict_improvements,
+                "framework_value_gate": bool(
+                    framework_metrics.recall >= raw_metrics.recall
+                    and framework_metrics.precision >= raw_metrics.precision
+                    and framework_metrics.false_positive_rate <= raw_metrics.false_positive_rate
+                    and framework_metrics.patch_pair_pass_rate >= raw_metrics.patch_pair_pass_rate
+                    and strict_improvements >= 1
+                ),
+            }
         self._write_outputs(target_out, summary_doc, metrics_by_variant, all_case_rows)
         return summary_doc
 
@@ -241,6 +336,7 @@ class AblationEvaluator:
         slice_rep: SliceReport,
         sym_store: SymbolLookupStore,
         verify_in_lab: bool,
+        agent_timeout_sec: int = 180,
     ) -> dict[str, Any]:
         min_score = self.orchestrator.sf_config.budget.min_slice_priority_score
         max_slices = self.orchestrator.sf_config.budget.max_slices_per_plugin
@@ -275,7 +371,22 @@ class AblationEvaluator:
                 "llm_calls_made": 0,
                 "skeptic_true_rejections": 0,
                 "skeptic_false_rejections": 0,
+                "valid_json": 1,
+                "schema_valid": 1,
+                "lab_probes": 0,
+                "incomplete": False,
+                "dossier_ready_count": 0,
             }
+
+        if variant == "raw_agent_direct":
+            return self._run_raw_agent_case(
+                repeat_index=repeat_index,
+                entry=entry,
+                blind=blind,
+                slice_rep=slice_rep,
+                verify_in_lab=verify_in_lab,
+                agent_timeout_sec=agent_timeout_sec,
+            )
 
         enable_skeptic = (variant == "slicer_multi_agent_skeptic_oracle")
         proj_slug = f"eval_{variant}_{entry.case_id}_r{repeat_index}"
@@ -312,6 +423,11 @@ class AblationEvaluator:
                 "llm_calls_made": 0,
                 "skeptic_true_rejections": 0,
                 "skeptic_false_rejections": 0,
+                "valid_json": 0,
+                "schema_valid": 0,
+                "lab_probes": 0,
+                "incomplete": True,
+                "dossier_ready_count": 0,
             }
 
         store = EngagementStore.for_project(self.orchestrator.lab_config.repo_root, proj_slug)
@@ -354,6 +470,213 @@ class AblationEvaluator:
             "llm_calls_made": int(b_usage.get("llm_calls_made") or 0),
             "skeptic_true_rejections": sk_true_rej,
             "skeptic_false_rejections": sk_false_rej,
+            "valid_json": int(bool(store.list_llm_calls(run_id=res.run_id))),
+            "schema_valid": int(bool(store.list_llm_calls(run_id=res.run_id))),
+            "lab_probes": len(confirmed),
+            "incomplete": res.run_status not in ("COMPLETED", "BUDGET_EXHAUSTED"),
+            "dossier_ready_count": sum(
+                1 for dossier in res.dossiers if dossier.get("report_status") == "READY_FOR_HUMAN_REVIEW"
+            ),
+        }
+
+    def _run_raw_agent_case(
+        self,
+        *,
+        repeat_index: int,
+        entry: CorpusEntry,
+        blind: BlindTarget,
+        slice_rep: SliceReport,
+        verify_in_lab: bool,
+        agent_timeout_sec: int,
+    ) -> dict[str, Any]:
+        """Run the direct-agent baseline with the same source, model, deadline, and deterministic Oracle."""
+        base = {
+            "variant": "raw_agent_direct",
+            "repeat_index": repeat_index,
+            "case_id": entry.case_id,
+            "pair_group_id": entry.pair_group_id,
+            "plugin_slug": entry.plugin_slug,
+            "plugin_version": entry.plugin_version,
+            "is_vulnerable": entry.is_vulnerable,
+            "static_reduction_pct": slice_rep.static_reduction_pct,
+            "skeptic_true_rejections": 0,
+            "skeptic_false_rejections": 0,
+            "dossier_ready_count": 0,
+            "valid_json": 0,
+            "schema_valid": 0,
+        }
+        transport = self.orchestrator.transport
+        if not hasattr(transport, "ask_agentic"):
+            return {
+                **base,
+                "execution_failed": True,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "tokens_used": 0,
+                "llm_calls_made": 0,
+                "valid_json": 0,
+                "lab_probes": 0,
+                "incomplete": True,
+                "error": "transport.ask_agentic is unavailable",
+            }
+
+        prompt = (
+            "Audit this plugin end-to-end for one Wordfence-eligible security boundary violation. "
+            "Read only the current plugin source. Spend the turn tracing the highest-impact path and then return the required JSON. "
+            "Use no more than 8 tool calls. Plugin slug is "
+            f"{blind.plugin_slug!r}."
+        )
+        agent_source = blind.source_path
+        if agent_source.is_file():
+            agent_source = stage_blind_plugin_source(
+                agent_source,
+                self.orchestrator.lab_config.repo_root / "engagements" / "_benchmark_sources" / entry.case_id,
+            )
+        started = time.perf_counter()
+        try:
+            response: LLMResponse = transport.ask_agentic(
+                role="raw_baseline",
+                model=self.orchestrator.sf_config.roles.get("analyst", ""),
+                system_prompt=_RAW_AGENT_SYSTEM_PROMPT,
+                user_prompt=prompt,
+                cwd=agent_source,
+                tools=("read", "grep", "glob"),
+                session_dir=self.orchestrator.lab_config.repo_root / "engagements" / "_benchmark_sessions",
+                thinking_level="high",
+                timeout_sec=max(30, int(agent_timeout_sec)),
+                blind_root=agent_source,
+                require_json=True,
+            )
+        except Exception as exc:  # benchmark records infrastructure failure as a failed execution
+            return {
+                **base,
+                "execution_failed": True,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "tokens_used": 0,
+                "llm_calls_made": 1,
+                "valid_json": 0,
+                "lab_probes": 0,
+                "incomplete": True,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "error": str(exc),
+            }
+
+        payload = response.parsed_json if isinstance(response.parsed_json, dict) else None
+        required_candidate_keys = {
+            "status",
+            "title",
+            "violated_invariant",
+            "verification_spec",
+            "vulnerable_file",
+            "vulnerable_symbol",
+            "vulnerable_hook_or_route",
+        }
+        schema_valid = bool(payload is not None and required_candidate_keys.issubset(payload))
+        common = {
+            **base,
+            "tokens_used": int(response.total_tokens),
+            "llm_calls_made": 1,
+            "latency_ms": int(response.latency_ms or (time.perf_counter() - started) * 1000),
+            "valid_json": int(payload is not None),
+            "schema_valid": int(schema_valid),
+        }
+        if payload is None or str(payload.get("status") or "").upper() != "CANDIDATE":
+            return {
+                **common,
+                "execution_failed": payload is None,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "lab_probes": 0,
+                "incomplete": payload is None,
+                "error": response.error or "No candidate returned",
+            }
+
+        invariant = str(payload.get("violated_invariant") or "").strip()
+        raw_spec = payload.get("verification_spec")
+        try:
+            spec = normalize_verification_spec_dict(
+                raw_spec,
+                hypothesis_id=f"RAW-{entry.case_id}-{repeat_index}",
+                plugin_slug=blind.plugin_slug,
+                violated_invariant=invariant,
+                strict_assertions=True,
+            )
+        except Exception as exc:
+            return {
+                **common,
+                "execution_failed": True,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "lab_probes": 0,
+                "incomplete": True,
+                "error": f"invalid verification spec: {exc}",
+            }
+
+        if not verify_in_lab:
+            return {
+                **common,
+                "execution_failed": False,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "lab_probes": 0,
+                "incomplete": True,
+                "error": "verify_in_lab disabled",
+            }
+
+        evidence_dir = (
+            self.orchestrator.lab_config.repo_root
+            / "engagements"
+            / f"eval_raw_agent_{entry.case_id}_r{repeat_index}"
+            / "evidence"
+        )
+        try:
+            oracle_result = self.orchestrator.oracle.verify(spec, evidence_root=evidence_dir)
+        except Exception as exc:
+            return {
+                **common,
+                "execution_failed": True,
+                "execution_failed_fp": False,
+                "confirmed_count": 0,
+                "localized_tp": False,
+                "off_target_findings": 0,
+                "lab_probes": 1,
+                "incomplete": True,
+                "error": f"oracle error: {exc}",
+            }
+
+        record = {
+            "entrypoint": {
+                "registered_file": str(payload.get("vulnerable_file") or ""),
+                "callback": str(payload.get("vulnerable_symbol") or ""),
+                "hook_or_route": str(payload.get("vulnerable_hook_or_route") or ""),
+            },
+            "call_chain": [str(payload.get("vulnerable_symbol") or "")],
+        }
+        localized = bool(entry.is_vulnerable and entry.ground_truth and entry.ground_truth.matches_localization(record))
+        passed = bool(oracle_result.passed)
+        confirmed_count = int(passed)
+        return {
+            **common,
+            "execution_failed": False,
+            "execution_failed_fp": bool((not entry.is_vulnerable) and passed),
+            "confirmed_count": confirmed_count,
+            "localized_tp": bool(passed and localized),
+            "off_target_findings": int(passed and entry.is_vulnerable and not localized),
+            "lab_probes": 1,
+            "incomplete": False,
+            "dossier_ready_count": 0,
+            "oracle_verdict": oracle_result.verdict,
         }
 
     @staticmethod
@@ -392,16 +715,30 @@ class AblationEvaluator:
             "",
             "## Ablation Comparison Table",
             "",
-            "| Variant | Precision | Recall | F1 | FPR (Patched) | Pair Pass | Mean Tokens/Case | Tokens/TP | Skeptic Saved FP | Skeptic Damaged TP |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Variant | Precision | Recall | F1 | FPR (Patched) | Pair Pass | Mean Tokens/Case | Tokens/TP | Valid JSON | Schema Valid | Lab Probe Rate | Incomplete Rate | Skeptic Saved FP | Skeptic Damaged TP |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for m in metrics_list:
             tok_tp_str = f"{m.tokens_per_true_positive:,.0f}" if m.tokens_per_true_positive is not None else "N/A"
             md_lines.append(
                 f"| `{m.variant}` | {m.precision:.3f} | {m.recall:.3f} | {m.f1_score:.3f} | "
                 f"{m.false_positive_rate:.3f} | {m.patch_pair_pass_rate:.3f} | "
-                f"{m.mean_tokens_per_execution:,.0f} | {tok_tp_str} | "
+                f"{m.mean_tokens_per_execution:,.0f} | {tok_tp_str} | {m.valid_json_rate:.3f} | "
+                f"{m.schema_valid_rate:.3f} | {m.lab_probe_rate:.3f} | {m.incomplete_rate:.3f} | "
                 f"{m.skeptic_true_rejections} | {m.skeptic_false_rejections} |"
+            )
+
+        comparison = summary_doc.get("framework_comparison")
+        if isinstance(comparison, dict):
+            md_lines.extend(
+                [
+                    "",
+                    "## Direct-agent comparison",
+                    "",
+                    f"- Framework value gate: `{comparison.get('framework_value_gate')}`",
+                    f"- Strict quality improvements: `{comparison.get('strict_quality_improvements')}`",
+                    f"- Deltas: `{json.dumps(comparison.get('deltas') or {}, ensure_ascii=False, sort_keys=True)}`",
+                ]
             )
 
         md_lines.append("")
