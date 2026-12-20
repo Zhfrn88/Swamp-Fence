@@ -452,9 +452,10 @@ class OMPHeadlessBridge:
             acc_out += out_t
             acc_tot += tot_t
 
-            if rc == 124 and not raw_txt.strip():
-                # Timeout with nothing recovered: retrying would spend another full timeout for the same
-                # non-answer. Report it as a non-fatal empty turn so the caller can skip pivot the slice.
+            if rc == 124:
+                # Timeout with or without partial output is non-fatal. Retrying
+                # would spend another full timeout for the same turn, while the
+                # caller can preserve the session and decide how to continue.
                 elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
                 return LLMResponse(
                     call_id=call_id,
@@ -462,14 +463,17 @@ class OMPHeadlessBridge:
                     model=active_model,
                     gateway=gateway,
                     parsed_json=None,
-                    raw_text="",
+                    raw_text=raw_txt,
                     prompt_sha256=prompt_hash,
-                    response_sha256=hashlib.sha256(b"").hexdigest(),
+                    response_sha256=hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
                     input_tokens=acc_in,
                     output_tokens=acc_out,
                     total_tokens=acc_tot,
                     latency_ms=elapsed_ms,
-                    error=f"omp turn timeout ({self.timeout_sec}s) (no output)",
+                    error=(
+                        f"omp turn timeout ({self.timeout_sec}s)"
+                        + (" (partial output recovered)" if raw_txt.strip() else " (no output)")
+                    ),
                     fatal_gateway_error=False,
                 )
 
@@ -864,7 +868,9 @@ class OMPHeadlessBridge:
                     except OSError:
                         pass
 
-            timer = threading.Timer(max(5, int(timeout_sec)), _on_timeout)
+            # Give OMP's own --max-time deadline a short grace period to emit
+            # its final NDJSON events before the external watchdog kills it.
+            timer = threading.Timer(max(5, int(timeout_sec) + 3), _on_timeout)
             timer.daemon = True
             timer.start()
 
@@ -951,6 +957,12 @@ class OMPHeadlessBridge:
 
             raw_stdout = "".join(stdout_lines)
             text, thinking_text, tool_calls, usage, session_id = _parse_omp_json_stream_rich(raw_stdout)
+            # OMP exits with rc=1 when --max-time aborts an in-flight turn.
+            # Normalize that provider-specific result to our timeout contract
+            # so it is recoverable instead of being marked fatal.
+            normalized_rc = int(rc)
+            if "deadline exceeded" in raw_stdout.lower() or "deadline exceeded" in "".join(stderr_chunks).lower():
+                normalized_rc = 124
             saved_session_path = ""
             if session_dir is not None and session_id:
                 matches = list(Path(session_dir).rglob(f"*{session_id}*.jsonl"))
@@ -959,7 +971,7 @@ class OMPHeadlessBridge:
             elif session_dir is not None and resume_session is not None and Path(resume_session).is_file():
                 saved_session_path = str(Path(resume_session).resolve())
 
-            return text, thinking_text, tool_calls, usage, int(rc), "".join(stderr_chunks).strip(), saved_session_path
+            return text, thinking_text, tool_calls, usage, normalized_rc, "".join(stderr_chunks).strip(), saved_session_path
         finally:
             if proc is not None and proc.poll() is None:
                 try:
