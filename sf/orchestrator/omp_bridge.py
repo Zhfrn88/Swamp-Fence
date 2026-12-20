@@ -9,13 +9,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
+from ..novelty.blind_guard import BlindModeViolationError
 from .discovery import locate_omp_binary
+from .launcher import repair_session_tail
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -86,6 +89,17 @@ def _scan_balanced_json_objects(text: str) -> list[dict[str, Any]]:
     return found
 
 
+# Keys that identify the *decision/answer* object when a model emits several top-level JSON objects.
+_DECISION_KEYS: tuple[str, ...] = (
+    "decision",
+    "track_status",
+    "analysis_summary",
+    "experiments",
+    "next_plan",
+    "verification_spec",
+)
+
+
 def extract_first_json_object(text: str) -> dict[str, Any] | None:
     """Extract the primary decision JSON object from raw, `<think>`-wrapped, fenced, or prose model output."""
     raw = (text or "").strip()
@@ -107,24 +121,81 @@ def extract_first_json_object(text: str) -> dict[str, Any] | None:
                 fenced_candidates.append(fenced)
         if fenced_candidates:
             for fc in reversed(fenced_candidates):
-                if "decision" in fc:
+                if any(k in fc for k in _DECISION_KEYS):
                     return fc
+            # No semantic marker: the model's final answer is the last block it wrote, not the first.
             return fenced_candidates[-1]
 
         balanced = _scan_balanced_json_objects(target)
         if balanced:
             for bc in reversed(balanced):
-                if "decision" in bc:
+                if any(k in bc for k in _DECISION_KEYS):
                     return bc
-            return balanced[0]
+            # Final answer normally comes last; returning balanced[0] silently took an early example
+            # or partial object (the deep-research round schema carries no `decision` key).
+            return balanced[-1]
 
     return None
 
 
-def _parse_omp_json_stream(stdout: str) -> tuple[str, dict[str, int]]:
-    """Extract assistant message text and normalized token counts from `omp -p --mode json` NDJSON stream."""
+_FORBIDDEN_TOOL_PATH_TOKENS = (
+    "wordfence_index",
+    ".wordfence_api_key",
+    "llm_cache",
+    "cache/downloads",
+    "cache\\downloads",
+    "wordfence.py",
+)
+
+
+def _check_tool_args_blind_sandbox(args: Any, blind_root: Path | None) -> None:
+    """Block read/grep/glob calls attempting to leave the isolated plugin directory or inspect advisory stores."""
+    if blind_root is None:
+        return
+    resolved_root = blind_root.resolve()
+    serialized = json.dumps(args, ensure_ascii=False)
+    low = serialized.lower()
+    for tok in _FORBIDDEN_TOOL_PATH_TOKENS:
+        if tok in low:
+            raise BlindModeViolationError(
+                f"Agen Blind Discovery mencoba mengakses path/advisory terlarang ({tok})!"
+            )
+
+    def _walk(val: Any) -> None:
+        if isinstance(val, dict):
+            for k, v in val.items():
+                if k in ("path", "file", "dir", "directory", "cwd") and isinstance(v, str) and v.strip():
+                    raw_p = Path(v.strip())
+                    cand = (resolved_root / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
+                    try:
+                        cand.relative_to(resolved_root)
+                    except ValueError as exc:
+                        raise BlindModeViolationError(
+                            f"Agen Blind Discovery mencoba keluar dari direktori plugin terisolasi: {v!r}"
+                        ) from exc
+                _walk(v)
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item)
+
+    _walk(args)
+
+
+def _parse_omp_json_stream_rich(
+    stdout: str,
+) -> tuple[str, str, list[dict[str, Any]], dict[str, int], str]:
+    """Extract text, thinking blocks, tool call traces, usage, and session_id from `omp --mode json` NDJSON."""
     final_msg: dict[str, Any] | None = None
     usage_raw: dict[str, Any] = {}
+    thinking_chunks: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    session_id = ""
+    seen_thinking_hashes: set[str] = set()
+    # OMP emits incremental `message_update` events before the final
+    # `message_end`.  A hard timeout can terminate the process between those
+    # events, so retain the deltas as a recoverable partial response.
+    text_deltas: list[str] = []
+    thinking_deltas: list[str] = []
 
     for raw_line in (stdout or "").splitlines():
         line = raw_line.strip()
@@ -136,21 +207,47 @@ def _parse_omp_json_stream(stdout: str) -> tuple[str, dict[str, int]]:
             continue
 
         ev_type = ev.get("type")
-        if ev_type == "turn_end":
+        if ev_type == "session" and ev.get("id"):
+            session_id = str(ev["id"])
+        elif ev_type == "message_update":
+            update = ev.get("assistantMessageEvent")
+            if isinstance(update, dict):
+                update_type = str(update.get("type") or "")
+                delta = str(update.get("delta") or "")
+                if update_type == "text_delta" and delta:
+                    text_deltas.append(delta)
+                elif update_type == "thinking_delta" and delta:
+                    thinking_deltas.append(delta)
+        elif ev_type == "tool_execution_start":
+            tool_calls.append(
+                {
+                    "tool": str(ev.get("toolName") or ev.get("tool") or ""),
+                    "args": ev.get("args") if isinstance(ev.get("args"), dict) else {},
+                }
+            )
+        elif ev_type in ("turn_end", "message_end"):
             msg = ev.get("message")
-            if isinstance(msg, dict):
+            if isinstance(msg, dict) and (ev_type == "turn_end" or msg.get("role") == "assistant"):
                 final_msg = msg
                 if isinstance(msg.get("usage"), dict):
                     usage_raw = msg["usage"]
-        elif ev_type == "message_end":
-            msg = ev.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                final_msg = msg
-                if isinstance(msg.get("usage"), dict):
-                    usage_raw = msg["usage"]
+                for blk in msg.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "thinking":
+                        th = str(blk.get("thinking") or blk.get("text") or "").strip()
+                        if th:
+                            h = hashlib.sha256(th.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                            if h not in seen_thinking_hashes:
+                                seen_thinking_hashes.add(h)
+                                thinking_chunks.append(th)
 
     if final_msg is None:
-        return "", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        return (
+            "".join(text_deltas).strip(),
+            "\n\n".join(thinking_chunks) or "".join(thinking_deltas).strip(),
+            tool_calls,
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            session_id,
+        )
 
     parts = [
         str(blk.get("text") or "")
@@ -158,6 +255,10 @@ def _parse_omp_json_stream(stdout: str) -> tuple[str, dict[str, int]]:
         if isinstance(blk, dict) and blk.get("type") == "text"
     ]
     joined = "\n".join(parts).strip()
+    if not joined and text_deltas:
+        joined = "".join(text_deltas).strip()
+    if not thinking_chunks and thinking_deltas:
+        thinking_chunks.append("".join(thinking_deltas).strip())
     if not joined and final_msg.get("errorMessage"):
         joined = f"[OMP_ERROR] {final_msg['errorMessage']}"
 
@@ -178,11 +279,18 @@ def _parse_omp_json_stream(stdout: str) -> tuple[str, dict[str, int]]:
         or usage_raw.get("total_tokens")
         or (in_tok + out_tok)
     )
-    return joined, {
+    usage = {
         "input_tokens": max(0, in_tok),
         "output_tokens": max(0, out_tok),
         "total_tokens": max(0, tot_tok),
     }
+    return joined, "\n\n".join(thinking_chunks), tool_calls, usage, session_id
+
+
+def _parse_omp_json_stream(stdout: str) -> tuple[str, dict[str, int]]:
+    """Extract assistant message text and normalized token counts from `omp -p --mode json` NDJSON stream."""
+    text, _, _, usage, _ = _parse_omp_json_stream_rich(stdout)
+    return text, usage
 
 
 @dataclass(frozen=True)
@@ -204,6 +312,9 @@ class LLMResponse:
     cached: bool = False
     error: str = ""
     fatal_gateway_error: bool = False
+    thinking_text: str = ""
+    tool_calls: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    session_path: str = ""
 
 
 class LLMTransport(Protocol):
@@ -221,7 +332,7 @@ class LLMTransport(Protocol):
 
 
 class OMPHeadlessBridge:
-    """Executes tool-disabled (`--no-tools`) OMP turns so agents cannot browse repos wildly or bypass gates."""
+    """Executes resilient OMP turns with strict token accounting, session tail repair, and fallback models."""
 
     def __init__(
         self,
@@ -229,12 +340,31 @@ class OMPHeadlessBridge:
         *,
         timeout_sec: int = 180,
         max_json_retries: int = 2,
+        fallback_models: tuple[str, ...] = (),
+        transient_retries: int = 2,
     ) -> None:
         self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.timeout_sec = timeout_sec
         self.max_json_retries = max(0, int(max_json_retries))
+        self.fallback_models = tuple(dict.fromkeys(str(m).strip() for m in fallback_models if str(m).strip()))
+        self.transient_retries = max(0, int(transient_retries))
         self._omp_bin: str | None = None
+
+    @staticmethod
+    def _is_transient_gateway_failure(err_msg: str, rc: int) -> bool:
+        low = (err_msg or "").lower()
+        return rc in (124,) or any(
+            tok in low
+            for tok in ("429", "502", "503", "504", "timeout", "rate limit", "temporar", "reset", "econnreset", "overloaded", "unavailable")
+        )
+
+    def _model_candidates(self, primary_model: str) -> list[str]:
+        out = [primary_model]
+        for fb in self.fallback_models:
+            if fb not in out:
+                out.append(fb)
+        return out
 
     def _binary(self) -> str:
         if self._omp_bin is None:
@@ -275,6 +405,7 @@ class OMPHeadlessBridge:
                     total_tokens=int(cached_doc.get("total_tokens") or 0),
                     latency_ms=0,
                     cached=True,
+                    thinking_text=str(cached_doc.get("thinking_text") or ""),
                 )
             except (OSError, json.JSONDecodeError):
                 pass
@@ -286,10 +417,27 @@ class OMPHeadlessBridge:
         start_ns = time.perf_counter_ns()
         last_raw = ""
         last_err = ""
+        last_thinking = ""
 
-        for attempt in range(self.max_json_retries + 1):
-            raw_txt, usage, rc, stderr = self._invoke_omp_once(model, system_prompt, active_user_prompt)
+        active_model = model
+        model_pool = self._model_candidates(model)
+        pool_idx = 0
+        gw_failures = 0
+
+        attempt = 0
+        max_total_attempts = self.max_json_retries + 1 + (self.transient_retries * max(1, len(model_pool)))
+        while attempt < max_total_attempts:
+            attempt += 1
+            raw_txt, th_txt, _, usage, rc, stderr, _ = self._invoke_omp_popen(
+                model=active_model,
+                system_prompt=system_prompt,
+                user_prompt=active_user_prompt,
+                tools=(),
+                timeout_sec=self.timeout_sec,
+            )
             last_raw = raw_txt
+            if th_txt:
+                last_thinking = th_txt
 
             # Fallback token estimation ONLY if gateway omitted usage metadata on non-empty execution
             in_t = usage["input_tokens"]
@@ -304,13 +452,45 @@ class OMPHeadlessBridge:
             acc_out += out_t
             acc_tot += tot_t
 
-            if raw_txt.startswith("[OMP_ERROR]") or (rc != 0 and not raw_txt.strip()):
+            if rc == 124 and not raw_txt.strip():
+                # Timeout with nothing recovered: retrying would spend another full timeout for the same
+                # non-answer. Report it as a non-fatal empty turn so the caller can skip pivot the slice.
                 elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
-                err_msg = raw_txt if raw_txt.startswith("[OMP_ERROR]") else f"omp rc={rc}: {stderr[:240]}"
                 return LLMResponse(
                     call_id=call_id,
                     role=role,
-                    model=model,
+                    model=active_model,
+                    gateway=gateway,
+                    parsed_json=None,
+                    raw_text="",
+                    prompt_sha256=prompt_hash,
+                    response_sha256=hashlib.sha256(b"").hexdigest(),
+                    input_tokens=acc_in,
+                    output_tokens=acc_out,
+                    total_tokens=acc_tot,
+                    latency_ms=elapsed_ms,
+                    error=f"omp turn timeout ({self.timeout_sec}s) (no output)",
+                    fatal_gateway_error=False,
+                )
+
+            if raw_txt.startswith("[OMP_ERROR]") or (rc != 0 and not raw_txt.strip()):
+                err_msg = raw_txt if raw_txt.startswith("[OMP_ERROR]") else f"omp rc={rc}: {stderr[:240]}"
+                gw_failures += 1
+                if gw_failures <= self.transient_retries and self._is_transient_gateway_failure(err_msg, rc):
+                    time.sleep(min(6.0, 1.5 * gw_failures))
+                    continue
+                if pool_idx + 1 < len(model_pool):
+                    pool_idx += 1
+                    active_model = model_pool[pool_idx]
+                    gateway = active_model.split("/", 1)[0] if "/" in active_model else "default"
+                    gw_failures = 0
+                    time.sleep(1.0)
+                    continue
+                elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+                return LLMResponse(
+                    call_id=call_id,
+                    role=role,
+                    model=active_model,
                     gateway=gateway,
                     parsed_json=None,
                     raw_text=raw_txt,
@@ -322,6 +502,7 @@ class OMPHeadlessBridge:
                     latency_ms=elapsed_ms,
                     error=err_msg,
                     fatal_gateway_error=True,
+                    thinking_text=last_thinking,
                 )
 
             parsed = extract_first_json_object(raw_txt)
@@ -335,6 +516,7 @@ class OMPHeadlessBridge:
                             {
                                 "parsed_json": parsed,
                                 "raw_text": raw_txt,
+                                "thinking_text": last_thinking,
                                 "input_tokens": acc_in,
                                 "output_tokens": acc_out,
                                 "total_tokens": acc_tot,
@@ -358,6 +540,7 @@ class OMPHeadlessBridge:
                     output_tokens=acc_out,
                     total_tokens=acc_tot,
                     latency_ms=elapsed_ms,
+                    thinking_text=last_thinking,
                 )
 
             last_err = f"Output model tidak mengandung objek JSON valid (preview={raw_txt[:160]!r})"
@@ -382,54 +565,406 @@ class OMPHeadlessBridge:
             total_tokens=acc_tot,
             latency_ms=elapsed_ms,
             error=last_err,
+            thinking_text=last_thinking,
+        )
+
+    def ask_agentic(
+        self,
+        *,
+        role: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        cwd: Path,
+        tools: tuple[str, ...] = ("read", "grep", "glob"),
+        session_dir: Path | None = None,
+        resume_session: Path | None = None,
+        thinking_level: str = "high",
+        timeout_sec: int = 420,
+        blind_root: Path | None = None,
+        require_json: bool = True,
+        stream_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> LLMResponse:
+        """Execute a tool-enabled, thinking-enabled, session-persisted OMP agent turn with live streaming."""
+        call_id = f"call_{role}_{uuid.uuid4().hex[:14]}"
+        gateway = model.split("/", 1)[0] if "/" in model else "default"
+        prompt_hash = hashlib.sha256(
+            json.dumps([model, system_prompt, user_prompt], sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+        acc_in = 0
+        acc_out = 0
+        acc_tot = 0
+        all_tools: list[dict[str, Any]] = []
+        all_thinking: list[str] = []
+        active_prompt = user_prompt
+        active_resume = resume_session
+        start_ns = time.perf_counter_ns()
+        last_raw = ""
+        last_err = ""
+        latest_sess = str(resume_session) if resume_session else ""
+
+        active_model = model
+        model_pool = self._model_candidates(model)
+        pool_idx = 0
+        gw_failures = 0
+        json_retries_left = self.max_json_retries if require_json else 0
+        max_total_attempts = 1 + json_retries_left + (self.transient_retries * max(1, len(model_pool)))
+
+        for _ in range(max_total_attempts):
+            if active_resume is not None and active_resume.is_file():
+                repair_session_tail(active_resume)
+            raw_txt, th_txt, t_calls, usage, rc, stderr, sess_path = self._invoke_omp_popen(
+                model=active_model,
+                system_prompt=system_prompt,
+                user_prompt=active_prompt,
+                tools=tools,
+                cwd=cwd,
+                session_dir=session_dir,
+                resume_session=active_resume,
+                thinking_level=thinking_level,
+                timeout_sec=timeout_sec,
+                blind_root=blind_root,
+                stream_callback=stream_callback,
+            )
+            last_raw = raw_txt
+            if th_txt:
+                all_thinking.append(th_txt)
+            if t_calls:
+                all_tools.extend(t_calls)
+            if sess_path:
+                latest_sess = sess_path
+                active_resume = Path(sess_path)
+
+            in_t = usage["input_tokens"]
+            out_t = usage["output_tokens"]
+            tot_t = usage["total_tokens"]
+            if tot_t == 0 and raw_txt and not raw_txt.startswith("[OMP_ERROR]"):
+                in_t = max(1, (len(system_prompt) + len(active_prompt)) // 4)
+                out_t = max(1, len(raw_txt) // 4)
+                tot_t = in_t + out_t
+            acc_in += in_t
+            acc_out += out_t
+            acc_tot += tot_t
+
+            if rc == 124:
+                # Turn timeout: NOT a gateway failure and NOT worth retrying inside the same round (a retry
+                # would spend another full `timeout_sec`). Return whatever the turn produced, non-fatally, and
+                # let the caller decide whether to pivot or stop after repeated empty rounds.
+                elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+                return LLMResponse(
+                    call_id=call_id,
+                    role=role,
+                    model=active_model,
+                    gateway=gateway,
+                    parsed_json=extract_first_json_object(raw_txt) if require_json else None,
+                    raw_text=raw_txt,
+                    prompt_sha256=prompt_hash,
+                    response_sha256=hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
+                    input_tokens=acc_in,
+                    output_tokens=acc_out,
+                    total_tokens=acc_tot,
+                    latency_ms=elapsed_ms,
+                    error=(
+                        f"omp turn timeout ({timeout_sec}s)"
+                        + (" (partial output recovered)" if raw_txt.strip() else " (no output)")
+                    ),
+                    fatal_gateway_error=False,
+                    thinking_text="\n\n".join(all_thinking),
+                    tool_calls=tuple(all_tools),
+                    session_path=latest_sess,
+                )
+
+            if raw_txt.startswith("[OMP_ERROR]") or (rc != 0 and not raw_txt.strip()):
+                err_msg = raw_txt if raw_txt.startswith("[OMP_ERROR]") else f"omp rc={rc}: {stderr[:280]}"
+                gw_failures += 1
+                if gw_failures <= self.transient_retries and self._is_transient_gateway_failure(err_msg, rc):
+                    time.sleep(min(8.0, 2.0 * gw_failures))
+                    continue
+                if pool_idx + 1 < len(model_pool):
+                    pool_idx += 1
+                    active_model = model_pool[pool_idx]
+                    gateway = active_model.split("/", 1)[0] if "/" in active_model else "default"
+                    gw_failures = 0
+                    time.sleep(1.0)
+                    continue
+                elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+                return LLMResponse(
+                    call_id=call_id,
+                    role=role,
+                    model=active_model,
+                    gateway=gateway,
+                    parsed_json=None,
+                    raw_text=raw_txt,
+                    prompt_sha256=prompt_hash,
+                    response_sha256=hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
+                    input_tokens=acc_in,
+                    output_tokens=acc_out,
+                    total_tokens=acc_tot,
+                    latency_ms=elapsed_ms,
+                    error=err_msg,
+                    fatal_gateway_error=True,
+                    thinking_text="\n\n".join(all_thinking),
+                    tool_calls=tuple(all_tools),
+                    session_path=latest_sess,
+                )
+
+            parsed = extract_first_json_object(raw_txt) if require_json else None
+            if (not require_json) or parsed is not None:
+                elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+                return LLMResponse(
+                    call_id=call_id,
+                    role=role,
+                    model=active_model,
+                    gateway=gateway,
+                    parsed_json=parsed,
+                    raw_text=raw_txt,
+                    prompt_sha256=prompt_hash,
+                    response_sha256=hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
+                    input_tokens=acc_in,
+                    output_tokens=acc_out,
+                    total_tokens=acc_tot,
+                    latency_ms=elapsed_ms,
+                    thinking_text="\n\n".join(all_thinking),
+                    tool_calls=tuple(all_tools),
+                    session_path=latest_sess,
+                )
+
+            last_err = f"Output agen tidak mengandung JSON valid (preview={raw_txt[:160]!r})"
+            if json_retries_left <= 0:
+                break
+            json_retries_left -= 1
+            active_prompt = (
+                "[FORMAT REMINDER] Respons sebelumnya belum memuat satu objek JSON valid sesuai skema. "
+                "Berikan kesimpulan risetmu sekarang dalam SATU objek JSON valid tanpa mengubah hasil analisis kodemu."
+            )
+
+        elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
+        return LLMResponse(
+            call_id=call_id,
+            role=role,
+            model=model,
+            gateway=gateway,
+            parsed_json=None,
+            raw_text=last_raw,
+            prompt_sha256=prompt_hash,
+            response_sha256=hashlib.sha256(last_raw.encode("utf-8")).hexdigest(),
+            input_tokens=acc_in,
+            output_tokens=acc_out,
+            total_tokens=acc_tot,
+            latency_ms=elapsed_ms,
+            error=last_err,
+            thinking_text="\n\n".join(all_thinking),
+            tool_calls=tuple(all_tools),
+            session_path=latest_sess,
         )
 
     def _invoke_omp_once(self, model: str, system_prompt: str, user_prompt: str) -> tuple[str, dict[str, int], int, str]:
+        text, _, _, usage, rc, stderr, _ = self._invoke_omp_popen(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            tools=(),
+            timeout_sec=self.timeout_sec,
+        )
+        return text, usage, rc, stderr
+
+    def _invoke_omp_popen(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        tools: tuple[str, ...] = (),
+        cwd: Path | None = None,
+        session_dir: Path | None = None,
+        resume_session: Path | None = None,
+        thinking_level: str = "",
+        timeout_sec: int = 180,
+        blind_root: Path | None = None,
+        stream_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[str, str, list[dict[str, Any]], dict[str, int], int, str, str]:
         temp_dir: Path | None = None
+        proc: subprocess.Popen[str] | None = None
+        timed_out = False
+        blind_violation: BlindModeViolationError | None = None
         try:
-            if len(user_prompt) <= 5000 and "\x00" not in user_prompt:
+            if len(user_prompt) <= 3000 and "\n" not in user_prompt and "\x00" not in user_prompt:
                 prompt_arg = user_prompt
             else:
-                temp_dir = Path(tempfile.mkdtemp(prefix="sf_omp_", dir=str(self.cache_dir)))
+                temp_dir = Path(tempfile.mkdtemp(prefix="sf_omp_"))
                 pfile = temp_dir / "user_prompt.txt"
                 pfile.write_text(user_prompt, encoding="utf-8")
                 prompt_arg = f"@{pfile}"
 
-            argv = [
+            argv: list[str] = [
                 self._binary(),
                 "-p",
                 "--mode",
                 "json",
-                "--no-tools",
-                "--tools",
-                "",
-                "--no-session",
-                "--no-context-files",
-                "--no-skills",
-                "--no-rules",
-                "--no-lsp",
-                "--no-extensions",
-                "--no-pty",
-                "--system-prompt",
-                system_prompt,
-                "--model",
-                model,
-                prompt_arg,
             ]
-            proc = subprocess.run(
+            if tools:
+                argv.extend(["--tools", ",".join(tools)])
+            else:
+                argv.extend(["--no-tools", "--tools", ""])
+
+            if session_dir is not None:
+                Path(session_dir).mkdir(parents=True, exist_ok=True)
+                argv.extend(["--session-dir", str(Path(session_dir).resolve())])
+                if resume_session is not None and Path(resume_session).is_file():
+                    argv.extend(["--resume", str(Path(resume_session).resolve())])
+            else:
+                argv.append("--no-session")
+
+            argv.extend(
+                [
+                    "--no-context-files",
+                    "--no-skills",
+                    "--no-rules",
+                    "--no-lsp",
+                    "--no-extensions",
+                    "--no-pty",
+                ]
+            )
+            # Let OMP stop the turn gracefully at the same boundary as the
+            # watchdog.  This gives print/json mode a chance to emit a final
+            # event and makes timeout recovery deterministic.
+            argv.extend(["--max-time", str(max(5, int(timeout_sec)))])
+            if thinking_level:
+                argv.extend(["--thinking", thinking_level])
+
+            argv.extend(
+                [
+                    "--system-prompt",
+                    system_prompt,
+                    "--model",
+                    model,
+                    prompt_arg,
+                ]
+            )
+
+            proc = subprocess.Popen(
                 argv,
+                cwd=str(cwd) if cwd else None,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self.timeout_sec,
                 shell=False,
             )
-            text, usage = _parse_omp_json_stream(proc.stdout)
-            return text, usage, proc.returncode, (proc.stderr or "").strip()
-        except subprocess.TimeoutExpired:
-            return "", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, 124, f"timeout {self.timeout_sec}s"
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            timer = threading.Timer(max(5, int(timeout_sec)), _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            stdout_lines: list[str] = []
+            stderr_chunks: list[str] = []
+
+            def _drain_stderr() -> None:
+                assert proc is not None and proc.stderr is not None
+                for ln in proc.stderr:
+                    stderr_chunks.append(ln)
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    stdout_lines.append(raw_line)
+                    line = raw_line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    ev_type = ev.get("type")
+                    if ev_type == "tool_execution_start":
+                        tname = str(ev.get("toolName") or ev.get("tool") or "")
+                        targs = ev.get("args") if isinstance(ev.get("args"), dict) else {}
+                        try:
+                            _check_tool_args_blind_sandbox(targs, blind_root)
+                        except BlindModeViolationError as b_err:
+                            blind_violation = b_err
+                            proc.kill()
+                            break
+                        if stream_callback is not None:
+                            stream_callback({"kind": "tool_start", "tool": tname, "args": targs})
+                    elif ev_type == "message_end":
+                        msg = ev.get("message")
+                        if isinstance(msg, dict) and msg.get("role") == "assistant" and stream_callback is not None:
+                            for blk in msg.get("content") or []:
+                                if isinstance(blk, dict) and blk.get("type") == "thinking":
+                                    th = str(blk.get("thinking") or "").strip()
+                                    if th:
+                                        stream_callback({"kind": "thinking", "text": th})
+                                elif isinstance(blk, dict) and blk.get("type") == "text":
+                                    tx = str(blk.get("text") or "").strip()
+                                    if tx:
+                                        stream_callback({"kind": "assistant_text", "text": tx})
+
+                rc = proc.wait(timeout=10)
+            finally:
+                timer.cancel()
+                err_thread.join(timeout=2)
+
+            if blind_violation is not None:
+                raise blind_violation
+
+            if timed_out:
+                # A killed turn is not an empty turn. Recover whatever the agent already streamed (thinking,
+                # tool calls, and the final assistant text if it had been emitted) so the research loop keeps
+                # the session and the round's work instead of throwing it away.
+                recovered_text, recovered_thinking, recovered_tools, recovered_usage, recovered_sid = _parse_omp_json_stream_rich(
+                    "".join(stdout_lines)
+                )
+                # Resolve the session file even though the turn was killed: without it the next round would
+                # start a FRESH conversation, re-reading the same files and never converging.
+                recovered_session = ""
+                if session_dir is not None and recovered_sid:
+                    matches = list(Path(session_dir).rglob(f"*{recovered_sid}*.jsonl"))
+                    if matches:
+                        recovered_session = str(matches[0])
+                if not recovered_session and session_dir is not None and resume_session is not None and Path(resume_session).is_file():
+                    recovered_session = str(Path(resume_session).resolve())
+                return (
+                    recovered_text,
+                    recovered_thinking,
+                    recovered_tools,
+                    recovered_usage,
+                    124,
+                    f"timeout {timeout_sec}s",
+                    recovered_session,
+                )
+
+            raw_stdout = "".join(stdout_lines)
+            text, thinking_text, tool_calls, usage, session_id = _parse_omp_json_stream_rich(raw_stdout)
+            saved_session_path = ""
+            if session_dir is not None and session_id:
+                matches = list(Path(session_dir).rglob(f"*{session_id}*.jsonl"))
+                if matches:
+                    saved_session_path = str(matches[0])
+            elif session_dir is not None and resume_session is not None and Path(resume_session).is_file():
+                saved_session_path = str(Path(resume_session).resolve())
+
+            return text, thinking_text, tool_calls, usage, int(rc), "".join(stderr_chunks).strip(), saved_session_path
         finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)

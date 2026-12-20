@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 from ..adapters.detector import WordPressEcosystemDetector
 from ..adapters.wordpress_php import WordPressPhpAdapter
-from ..errors import LabError, SwampFenceError
+from ..errors import InvariantViolationError, LabError, SwampFenceError
 from ..intake.patch_diff import PatchDiffAnalyzer, PatchDiffReport
 from ..intake.wordfence import KnownAdvisory, WordfenceAdvisoryIndex
-from ..intake.wp_org import WordPressOrgClient
+from ..intake.wp_org import WordPressOrgClient, detect_plugin_version_from_source, load_target_meta, save_target_meta
 from ..invariants.engine import SecurityInvariantDiscoveryEngine
 from ..lab.config import LabConfig
 from ..lab.manager import DockerLabManager
 from ..novelty.assessor import PostFreezeNoveltyAssessor
-from ..oracle.evaluator import DeterministicOracle, OracleResult, VerificationSpec
+from ..oracle.evaluator import (
+    INVARIANT_TO_CWES,
+    DeterministicOracle,
+    OracleResult,
+    VerificationSpec,
+)
 from ..pkg.graph_store import PKGGraphStore
 from ..report.dossier import WordfenceDossierGenerator
 from ..scope.intelligence import ScopeIntelligence
@@ -26,6 +33,7 @@ from ..store.ledger import (
     STATUS_DUPLICATE_SKIPPED,
     STATUS_ERROR,
     STATUS_INCONSISTENT,
+    STATUS_OUT_OF_SCOPE,
     STATUS_PENDING,
     STATUS_SAFE_OR_BLOCKED,
     STATUS_SKEPTIC_REJECTED,
@@ -35,7 +43,8 @@ from ..store.ledger import (
 )
 from ..wp_slicer.models import CompactSlice, SliceReport, SymbolLookupStore
 from ..wp_slicer.runner import PhpAstRunner, SlicerExecutionError
-from .config import SwampFenceConfig
+from .config import SwampFenceConfig, TokenBudgetPolicy
+from .deep_research import DeepResearchConfig, DeepResearchEngine
 from .omp_bridge import LLMResponse, LLMTransport, OMPHeadlessBridge
 from .prompts import (
     ANALYST_SYSTEM_PROMPT,
@@ -48,15 +57,7 @@ from .prompts import (
     parse_skeptic_decision,
 )
 
-_INVARIANT_TO_CWES: dict[str, set[int]] = {
-    "unauthorized_state_mutation": {284, 285, 862, 863, 269},
-    "authentication_bypass": {287, 288, 306},
-    "unauthorized_data_exposure": {200, 639, 862, 863},
-    "sql_structure_anomaly": {89},
-    "arbitrary_file_operation": {22, 73, 434, 98},
-    "csrf_state_mutation": {352},
-    "unescaped_output_reflection": {79},
-}
+_INVARIANT_TO_CWES = INVARIANT_TO_CWES
 
 
 def _match_deterministic_duplicate(
@@ -168,9 +169,23 @@ class SwampFenceOrchestrator:
         self.lab = lab_manager or DockerLabManager(self.lab_config)
         self.oracle = oracle or DeterministicOracle(self.lab)
         self.wp_org = wp_org_client or WordPressOrgClient()
-        self.transport = transport or OMPHeadlessBridge(
-            self.lab_config.repo_root / "cache" / "llm_cache"
+        fallback_pool = tuple(
+            dict.fromkeys(
+                m.strip()
+                for m in (
+                    self.sf_config.roles.get("skeptic", ""),
+                    self.sf_config.roles.get("orchestrator", ""),
+                    self.sf_config.roles.get("verifier", ""),
+                )
+                if m and m.strip()
+            )
         )
+        self.transport = transport or OMPHeadlessBridge(
+            self.lab_config.repo_root / "cache" / "llm_cache",
+            fallback_models=fallback_pool,
+            transient_retries=2,
+        )
+        self._last_wporg_meta: dict[str, Any] = {}
 
     def _resolve_target_artifacts(
         self,
@@ -192,6 +207,11 @@ class SwampFenceOrchestrator:
 
         # Treat as WordPress.org plugin slug
         meta = self.wp_org.fetch_plugin_info(str(target))
+        self._last_wporg_meta = {
+            "plugin_slug": meta.slug,
+            "plugin_version": meta.version,
+            "active_installs": meta.active_installs,
+        }
         dl_dir = self.lab_config.repo_root / "cache" / "downloads"
         primary_zip, _ = self.wp_org.download_plugin_zip(
             meta.slug,
@@ -243,6 +263,9 @@ class SwampFenceOrchestrator:
             cached=resp.cached,
             decision=decision,
             error=resp.error,
+            reasoning_text=resp.thinking_text,
+            tool_trace_json=json.dumps(list(resp.tool_calls), ensure_ascii=False),
+            session_path=resp.session_path,
         )
         return store.record_llm_call(rec)
 
@@ -261,6 +284,10 @@ class SwampFenceOrchestrator:
         use_llm_cache: bool = True,
         resume_run_id: str | None = None,
         precomputed_slices: tuple[SliceReport, SymbolLookupStore] | None = None,
+        depth: str = "auto",
+        min_duration_minutes: int | None = None,
+        max_duration_minutes: int | None = None,
+        live_stream: bool = True,
     ) -> PipelineRunResult:
         """Execute the full Swamp Fence hunting & deterministic proof loop."""
         analyst_model = self.sf_config.roles.get("analyst", "").strip()
@@ -288,6 +315,18 @@ class SwampFenceOrchestrator:
 
         proj = project_slug or resolved_slug
         store = EngagementStore.for_project(self.lab_config.repo_root, proj)
+        if resolved_ver == "local" and primary_source is not None and Path(primary_source).is_dir():
+            det_v = detect_plugin_version_from_source(Path(primary_source))
+            if det_v:
+                resolved_ver = det_v
+        if self._last_wporg_meta.get("plugin_slug") == resolved_slug:
+            save_target_meta(
+                store.engagement_dir,
+                plugin_slug=resolved_slug,
+                plugin_version=resolved_ver,
+                active_installs=self._last_wporg_meta.get("active_installs"),
+                is_closed=False,
+            )
 
         software_type = "plugin"
         if primary_source is not None:
@@ -315,6 +354,110 @@ class SwampFenceOrchestrator:
             actors_meta = self.lab_config.load_actors()
             if isinstance(actors_meta.get("fixtures"), dict):
                 lab_fixtures.update(actors_meta["fixtures"])
+
+        raw_depth = (depth or "auto").strip().lower()
+        if precomputed_slices is not None or resume_run_id is not None:
+            effective_depth = "quick"
+            depth_reason = "precomputed_slices_or_resume"
+        elif raw_depth in ("quick", "slicer", "fast"):
+            effective_depth = "quick"
+            depth_reason = "requested_quick"
+        elif raw_depth in ("deep", "deep_2h", "2h", "marathon"):
+            effective_depth = "deep_2h" if raw_depth in ("deep_2h", "2h", "marathon") else "deep"
+            depth_reason = "requested_deep"
+        else:
+            is_real_omp = isinstance(self.transport, OMPHeadlessBridge)
+            cfg_depth = getattr(self.sf_config.budget, "research_depth", "deep")
+            if is_real_omp and verify_in_lab and primary_source is not None and hasattr(self.transport, "ask_agentic"):
+                effective_depth = cfg_depth
+                depth_reason = "auto_omp_bridge_with_lab"
+            else:
+                effective_depth = "quick"
+                missing = []
+                if not is_real_omp:
+                    missing.append("real_omp_transport")
+                if not verify_in_lab:
+                    missing.append("verify_in_lab")
+                if primary_source is None:
+                    missing.append("primary_source")
+                if not hasattr(self.transport, "ask_agentic"):
+                    missing.append("transport.ask_agentic")
+                depth_reason = f"auto_downgraded_to_slice_only_missing={','.join(missing) or 'unknown'}"
+                if live_stream:
+                    print(
+                        f"[depth] auto depth downgraded to slice-only analysis ({depth_reason}). "
+                        "Run with --depth deep and the Docker lab up for tool-using zero-day research.",
+                        file=sys.stderr,
+                    )
+
+        if effective_depth != "quick" and primary_source is not None and hasattr(self.transport, "ask_agentic"):
+            pol = (
+                TokenBudgetPolicy.for_depth(effective_depth)
+                if effective_depth == "deep_2h"
+                else self.sf_config.budget
+            )
+            min_dur = int(min_duration_minutes) if min_duration_minutes is not None else int(pol.min_duration_minutes)
+            # Bound each LLM turn so a slow model cannot consume the whole audit
+            # budget in one round.  The deep engine applies the final deadline
+            # again immediately before each call.  A small floor keeps short
+            # smoke audits useful while avoiding the old 150-second minimum
+            # that made a one-minute run impossible.
+            if max_duration_minutes is not None and int(max_duration_minutes) > 0:
+                turn_timeout_sec = min(420, max(30, (int(max_duration_minutes) * 60) // 3))
+            else:
+                turn_timeout_sec = 420
+            deep_cfg = DeepResearchConfig(
+                research_depth=effective_depth,
+                max_tokens_per_run=max(pol.max_tokens_per_run, 2_500_000),
+                max_llm_calls_per_run=max(pol.max_llm_calls_per_run, 200),
+                min_duration_minutes=max(0, min_dur),
+                max_duration_minutes=(
+                    int(max_duration_minutes)
+                    if max_duration_minutes is not None
+                    else max(max(1, min_dur + 30), int(pol.max_duration_minutes))
+                ),
+                max_rounds=max(int(pol.max_investigation_rounds), 50 if effective_depth == "deep" else 80),
+                turn_timeout_sec=turn_timeout_sec,
+                min_code_coverage_ratio=(
+                    0.95 if effective_depth == "deep_2h" else float(getattr(pol, "min_code_coverage_ratio", 0.85))
+                ),
+                live_stream=live_stream,
+            )
+            engine = DeepResearchEngine(
+                transport=self.transport,  # type: ignore[arg-type]
+                oracle=self.oracle,
+                wp_root_repo=self.lab_config.repo_root,
+                analyst_model=analyst_model,
+                skeptic_model=skeptic_model,
+                require_independent_skeptic=skeptic_active,
+                wf_db_path=wf_db,
+                config=deep_cfg,
+            )
+            deep_out = engine.investigate(
+                primary_source=primary_source,
+                resolved_slug=resolved_slug,
+                resolved_ver=resolved_ver,
+                store=store,
+                mode=mode,
+                verify_in_lab=verify_in_lab,
+                enable_skeptic=skeptic_active,
+                enable_patch_diff=enable_patch_diff,
+                blind_discovery_mode=blind_discovery_mode,
+                prev_source=prev_source,
+                ast_slicer=PhpAstRunner(self.lab_config),
+                lab_fixtures=lab_fixtures,
+            )
+            return PipelineRunResult(
+                run_id=str(deep_out["run_id"]),
+                project_slug=str(deep_out["project_slug"]),
+                plugin_slug=str(deep_out["plugin_slug"]),
+                plugin_version=str(deep_out["plugin_version"]),
+                run_status=str(deep_out["run_status"]),
+                confirmed_findings=list(deep_out["confirmed_findings"]),
+                dossiers=list(deep_out["dossiers"]),
+                post_freeze_novelty=list(deep_out["post_freeze_novelty"]),
+                summary=dict(deep_out["summary"]),
+            )
 
         # Execute v2 WordPress PKG + Security Invariant Discovery + PHP AST Slicer (0 LLM tokens, strictly blind)
         if precomputed_slices is None:
@@ -485,7 +628,11 @@ class SwampFenceOrchestrator:
                 mode=mode,
                 require_independent_skeptic=skeptic_active,
                 distinct_models_configured=distinct_models,
-                config_snapshot=self.sf_config.to_dict(),
+                config_snapshot={
+                    **self.sf_config.to_dict(),
+                    "resolved_depth": effective_depth,
+                    "resolved_depth_reason": depth_reason,
+                },
             )
             already_done = set()
 
@@ -689,8 +836,23 @@ class SwampFenceOrchestrator:
                 )
 
             if analyst_final_decision.decision == "DISMISS_SAFE":
+                if live_stream:
+                    print(
+                        f"[SLICE {idx_num}/{len(eligible_slices)}] {slice_obj.slice_id} "
+                        f"({slice_obj.entrypoint.get('hook_or_route')}) -> DISMISS_SAFE",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 store.mark_slice_processed(run_id, slice_obj.slice_id, "DISMISSED_SAFE_BY_ANALYST")
                 continue
+
+            if live_stream:
+                print(
+                    f"[SLICE {idx_num}/{len(eligible_slices)}] {slice_obj.slice_id} -> PROPOSE_HYPOTHESIS: "
+                    f"{analyst_final_decision.title}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             assert analyst_final_decision.verification_spec is not None
             assert analyst_final_decision.verification_spec_raw is not None
@@ -841,8 +1003,25 @@ class SwampFenceOrchestrator:
                 continue
 
             if oracle_res.passed:
-                promoted_doc = store.promote_confirmed(hyp_id, oracle_res)
-                WordfenceDossierGenerator().write_dossier(promoted_doc, store.reports_dir)
+                tmeta = load_target_meta(store.engagement_dir)
+                t_installs = int(tmeta["active_installs"]) if tmeta.get("active_installs") is not None else None
+                t_closed = bool(tmeta.get("is_closed"))
+                try:
+                    promoted_doc = store.promote_confirmed(
+                        hyp_id,
+                        oracle_res,
+                        active_installs=t_installs,
+                        is_closed=t_closed,
+                    )
+                except InvariantViolationError:
+                    store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_OUT_OF_SCOPE)
+                    continue
+                WordfenceDossierGenerator().write_dossier(
+                    promoted_doc,
+                    store.reports_dir,
+                    active_installs=t_installs,
+                    is_closed=t_closed,
+                )
                 store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_CONFIRMED)
             else:
                 fail_status = (
@@ -913,6 +1092,10 @@ class SwampFenceOrchestrator:
         stop_on_first_novel_confirmed: bool = True,
         verify_in_lab: bool = True,
         use_llm_cache: bool = True,
+        depth: str = "auto",
+        min_duration_minutes: int | None = None,
+        max_duration_minutes: int | None = None,
+        live_stream: bool = True,
     ) -> CampaignRunResult:
         """
         Autonomous Wordfence Bug Bounty loop (Step 1 -> Step 6):
@@ -930,7 +1113,7 @@ class SwampFenceOrchestrator:
                 min_installs=min_installs,
                 max_installs=max_installs,
                 updated_within_days=updated_within_days,
-                per_page=max(25, int(max_plugins) * 4),
+                limit=max(1, int(max_plugins)),
             )
             targets_queue = [c.slug for c in candidates[: max(1, int(max_plugins))]]
 
@@ -956,6 +1139,10 @@ class SwampFenceOrchestrator:
                     enable_patch_diff=True,
                     blind_discovery_mode=True,
                     use_llm_cache=use_llm_cache,
+                    depth=depth,
+                    min_duration_minutes=min_duration_minutes,
+                    max_duration_minutes=max_duration_minutes,
+                    live_stream=live_stream,
                 )
             except SwampFenceError as exc:
                 plugin_runs.append(
