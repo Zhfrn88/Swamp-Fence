@@ -252,4 +252,16 @@ def derive_workflow_plans(
                 )
 
     plans.sort(key=lambda p: (-p.priority, p.workflow_id))
-    return [p.to_dict() for p in plans[: max(1, int(limit))]]
+    selected: list[dict[str, Any]] = []
+    per_entity_count: dict[str, int] = {}
+    max_per_entity = 4
+    max_total = max(1, int(limit))
+    for plan in plans:
+        cnt = per_entity_count.get(plan.entity_id, 0)
+        if cnt >= max_per_entity:
+            continue
+        per_entity_count[plan.entity_id] = cnt + 1
+        selected.append(plan.to_dict())
+        if len(selected) >= max_total:
+            break
+    return selected

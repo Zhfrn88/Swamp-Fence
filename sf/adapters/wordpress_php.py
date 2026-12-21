@@ -47,11 +47,12 @@ _WPDB_PROP_TABLE_RE = re.compile(
 
 _OPTION_CALL_RE = re.compile(
     r"\b(get_option|update_option|add_option|delete_option|update_site_option|get_site_option)\s*\(\s*"
-    r"(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*))",
+    r"(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*(?:->[A-Za-z_][A-Za-z0-9_]*)?))",
 )
 
 _USER_META_CALL_RE = re.compile(
-    r"\b(get_user_meta|update_user_meta|add_user_meta|delete_user_meta)\s*\(\s*[^,;]+,\s*(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*))",
+    r"\b(get_user_meta|update_user_meta|add_user_meta|delete_user_meta)\s*\(\s*[^,;]+,\s*"
+    r"(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*(?:->[A-Za-z_][A-Za-z0-9_]*)?))",
 )
 
 _USER_ROLE_CALL_RE = re.compile(
@@ -59,7 +60,8 @@ _USER_ROLE_CALL_RE = re.compile(
 )
 
 _POST_META_CALL_RE = re.compile(
-    r"\b(get_post_meta|update_post_meta|add_post_meta|delete_post_meta)\s*\(\s*[^,;]+,\s*(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*))",
+    r"\b(get_post_meta|update_post_meta|add_post_meta|delete_post_meta)\s*\(\s*[^,;]+,\s*"
+    r"(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*(?:->[A-Za-z_][A-Za-z0-9_]*)?))",
 )
 
 _POST_MUTATION_CALL_RE = re.compile(
