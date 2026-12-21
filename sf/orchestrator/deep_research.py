@@ -1124,6 +1124,75 @@ class DeepResearchEngine:
             focus_coverage_ratio = (len(read_files_seen & focus_file_set) / max(1, len(focus_file_set)))
 
             if round_num == 1:
+                # Keep the full lossless atlas on disk (`slices/attack_surface_atlas.json`),
+                # but send a compact ~15KB-25KB (~4K-6K token) working view to the LLM so
+                # 200K-window free gateways never stall 5-10 minutes ingesting a 300KB turn-1 JSON.
+                compact_atlas = {
+                    "plugin_slug": atlas.get("plugin_slug"),
+                    "plugin_version": atlas.get("plugin_version"),
+                    "slicer_status": atlas.get("slicer_status"),
+                    "entrypoint_kind_counts": atlas.get("entrypoint_kind_counts"),
+                    "total_files": len(atlas.get("files_inventory") or []),
+                    "total_entrypoints": len(atlas.get("all_entrypoints") or []),
+                    "multi_hop_chains_total": int(atlas.get("multi_hop_chains_total") or 0),
+                    "priority_file_risk_map": list(atlas.get("priority_file_risk_map") or [])[:25],
+                    "derived_attack_leads": list(atlas.get("derived_attack_leads") or [])[:12],
+                    "top_unauth_entrypoints": [
+                        {
+                            "kind": e.get("kind"),
+                            "route": e.get("hook_or_route"),
+                            "callback": e.get("callback"),
+                            "auth": e.get("default_auth"),
+                            "permission_callback": e.get("permission_callback"),
+                            "file": e.get("file"),
+                            "line": e.get("line"),
+                        }
+                        for e in (atlas.get("all_entrypoints") or [])
+                        if str(e.get("default_auth") or "") in ("unauthenticated", "contributor_or_public", "subscriber", "custom_permission_callback")
+                    ][:30],
+                    "hook_trust_boundaries": list(atlas.get("hook_trust_boundaries") or [])[:8],
+                    "unresolved_surface_leads": list(atlas.get("unresolved_surface_leads") or [])[:10],
+                    "top_chain_slices": [
+                        {
+                            "chain_id": c.get("chain_id"),
+                            "sink_class": c.get("sink_class"),
+                            "entry_auth": c.get("entry_auth"),
+                            "entry_route": c.get("entry_route"),
+                            "entry_symbol": c.get("entry_symbol"),
+                            "sink_file": c.get("sink_file"),
+                            "sink_line": c.get("sink_line"),
+                            "priority": c.get("priority"),
+                            "weakness_flags": c.get("weakness_flags"),
+                            "hops": [
+                                {"symbol_id": h.get("symbol_id"), "file": h.get("file"), "line": h.get("line"), "edge_kind": h.get("edge_kind")}
+                                for h in (c.get("hops") or [])[:4]
+                            ],
+                        }
+                        for c in (atlas.get("top_chain_slices") or [])[:5]
+                        if isinstance(c, dict)
+                    ],
+                    "novelty_missions_index": [
+                        {
+                            "mission_id": m.get("mission_id"),
+                            "axis": m.get("axis"),
+                            "priority": m.get("priority"),
+                            "hypothesis": str(m.get("hypothesis") or "")[:180],
+                        }
+                        for m in (atlas.get("novelty_missions") or [])[:12]
+                        if isinstance(m, dict)
+                    ],
+                    "workflow_plans_index": [
+                        {
+                            "workflow_id": w.get("workflow_id"),
+                            "entity_id": w.get("entity_id"),
+                            "priority": w.get("priority"),
+                            "hypothesis": str(w.get("hypothesis") or "")[:160],
+                        }
+                        for w in (atlas.get("workflow_plans") or [])[:10]
+                        if isinstance(w, dict)
+                    ],
+                    "lab_fixtures": atlas.get("lab_fixtures"),
+                }
                 user_prompt = json.dumps(
                     {
                         "mission": "DEEP_WORDFENCE_ZERO_DAY_RESEARCH",
@@ -1132,26 +1201,14 @@ class DeepResearchEngine:
                         "active_track": {"id": active_track_id, "focus": active_track_desc},
                         "active_novelty_mission": active_novelty_mission,
                         "all_tracks": [{"id": tid, "focus": td} for tid, td in RESEARCH_TRACKS],
-                        "attack_surface_atlas": atlas,
+                        "attack_surface_atlas": compact_atlas,
                         "instructions": (
                             "PHASE 1 (ARCHITECT UNDERSTANDING FIRST): Start by reading the main plugin file, "
-                            "highest-risk PHP controllers in `priority_file_risk_map`, JS callers in `js_surface_contracts`, "
-                            "and cross-file `hook_trust_boundaries` (`do_action`/`apply_filters` -> listeners). "
-                            "Build a genuine trust-boundary & state-machine model BEFORE finalizing tracks. "
-                            "Use no more than 8 tool calls in this turn, then return the JSON schema even if the track is incomplete. "
-                            "`derived_attack_leads` lists the target's OWN trust asymmetries (evidence-cited, derived "
-                            "from its entrypoints/guards/sinks/cron schedule/admin pages) - treat each as a starting "
-                            "hypothesis: falsify it with code, or extend it into a concrete exploit. `entrypoint_kind_counts` "
-                            "and `unresolved_surface_leads` show surfaces our static model could NOT resolve - read those "
-                            "by hand. `novelty_missions` are architecture-derived missions for state-machine confusion, "
-                            "cross-component trust relays, peer guard asymmetry, and dynamic boundaries. Select the "
-                            "highest-evidence mission, then read both sides of the boundary before proposing a probe. "
-                            "`workflow_plans` are deterministic writer→state→reader sequences. Execute them as a "
-                            "multi-step differential investigation when the active mission is a workflow. "
-                            "Return the exact active mission_id (or workflow_id) in your JSON. A track cannot be "
-                            "marked COMPLETE while the scheduled mission is unacknowledged. "
-                            "Propose concrete benign VerificationSpec experiments (PR:N / PR:L preferred, explicit "
-                            "assertions; `authorization_bypass` is available and needs no state change)."
+                            "highest-risk PHP controllers in `priority_file_risk_map`, and both sides of `active_novelty_mission`. "
+                            "Use no more than 6 tool calls in this turn, then return the JSON schema even if the track is incomplete. "
+                            "`derived_attack_leads` and `top_chain_slices` list the target's strongest multi-hop trust asymmetries — "
+                            "read both sides of the boundary before proposing a concrete benign VerificationSpec experiment. "
+                            "Return the exact active mission_id (or workflow_id) in your JSON."
                         ),
                     },
                     indent=2,
@@ -1159,7 +1216,7 @@ class DeepResearchEngine:
                 )
             else:
                 audit_notebook = {
-                    "architecture_notes": architecture_notes[-6:],
+                    "architecture_notes": architecture_notes[-5:],
                     "completed_tracks": completed_tracks,
                     "coverage": {
                         "files_read": len(read_files_seen & php_file_set),
@@ -1171,22 +1228,44 @@ class DeepResearchEngine:
                         "target_coverage_ratio": self.config.min_code_coverage_ratio,
                     },
                     "session_rotated": session_rotated_this_round,
-                    "recent_dismissed_safely": dismissed_notes[-16:],
-                    "verified_files_read_sample": sorted(read_files_seen)[-40:],
+                    "recent_dismissed_safely": dismissed_notes[-10:],
+                    "verified_files_read_sample": sorted(read_files_seen)[-30:],
                     "lab_probes_so_far": diagnostics["lab_probes"],
-                    "recent_experiments": experiments_history[-12:],
-                    "top_chain_slices": list(atlas.get("top_chain_slices") or [])[:6],
+                    "recent_experiments": experiments_history[-8:],
+                    "top_chain_slices": [
+                        {
+                            "chain_id": c.get("chain_id"),
+                            "sink_class": c.get("sink_class"),
+                            "entry_auth": c.get("entry_auth"),
+                            "entry_route": c.get("entry_route"),
+                            "sink_file": c.get("sink_file"),
+                            "sink_line": c.get("sink_line"),
+                            "priority": c.get("priority"),
+                        }
+                        for c in (atlas.get("top_chain_slices") or [])[:5]
+                        if isinstance(c, dict)
+                    ],
                     "multi_chains_total": int(atlas.get("multi_hop_chains_total") or 0),
-                    "top_derived_attack_leads": list(atlas.get("derived_attack_leads") or [])[:15],
+                    "top_derived_attack_leads": list(atlas.get("derived_attack_leads") or [])[:10],
                     "top_unauth_entrypoints": [
-                        e for e in (atlas.get("all_entrypoints") or [])
-                        if str(e.get("default_auth") or "") in ("unauthenticated", "contributor_or_public")
-                    ][:20],
-                    "priority_unread_files": priority_unread[:20],
-                    "other_unread_files": unread_files[:20],
-                    "novelty_missions": list(atlas.get("novelty_missions") or [])[:16],
-                    "workflow_plans": list(atlas.get("workflow_plans") or [])[:20],
-                    "novelty_scheduler": novelty_scheduler.snapshot(),
+                        {
+                            "kind": e.get("kind"),
+                            "route": e.get("hook_or_route"),
+                            "callback": e.get("callback"),
+                            "auth": e.get("default_auth"),
+                        }
+                        for e in (atlas.get("all_entrypoints") or [])
+                        if str(e.get("default_auth") or "") in ("unauthenticated", "contributor_or_public", "subscriber")
+                    ][:15],
+                    "priority_unread_files": [
+                        {"file": rf.get("file"), "risk_score": rf.get("risk_score")}
+                        for rf in priority_unread[:15]
+                    ],
+                    "other_unread_files": unread_files[:12],
+                    "novelty_scheduler": {
+                        k: novelty_scheduler.snapshot().get(k)
+                        for k in ("axis_attempts", "dismissed_entities", "remaining")
+                    },
                 }
                 if verify_in_lab and diagnostics["lab_probes"] == 0 and round_num >= 2:
                     pending_lab_feedback.append(
