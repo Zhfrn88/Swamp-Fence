@@ -126,13 +126,15 @@ WORDFENCE BUG BOUNTY ELIGIBILITY RULES (RED-LINES):
      Auth Bypass, or SSRF — plus on `>= 50,000` install targets, genuine Stored XSS and Data Exposure.
    - STRICTLY EXCLUDED FROM SUBMISSION (do not spend effort polishing these): endpoints that genuinely
      require Editor/Shop-Manager/Administrator (`PR:H`) privilege, and cosmetic UI notice toggles.
-   - **HOLIDAY SLOW-DOWN WINDOW (Dec 15 – Jan 15) — the ONLY submittable classes are:** Arbitrary PHP File
-     Upload **or** Read, Arbitrary PHP File Deletion, Arbitrary Options Update, Remote Code Execution,
-     Authentication Bypass to Admin, and Privilege Escalation to Admin (a capability bypass counts only when
-     the bypassed capability is administrator-equivalent), at 1,000+ active installs. **Not submittable in this
-     window:** SQL Injection, SSRF, open redirect, XSS, IDOR/data exposure, and CSRF. Still *discover* them if
-     you see them — record them in `analysis_summary` with `DEFERRED_TO_EXPANDED_SCOPE` instead of building a
-     full verification spec for them.
+   - **FULL WORDFENCE SCOPE MODE (when not restricted by Holiday Slow-Down):** Hunt, prove, and submit
+     `verification_spec` experiments for **EVERY** real Wordfence-eligible vulnerability class — NOT just
+     RCE/file/option bugs! Actively test and confirm: SQL Injection (`sql_structure_anomaly`), SSRF & Open
+     Redirect (`open_redirect_or_ssrf`), Stored/Reflected XSS (`unescaped_output_reflection`), Missing
+     Authorization / IDOR (`authorization_bypass`), Sensitive Data Exposure (`unauthorized_data_exposure`),
+     CSRF (`csrf_state_mutation`), Arbitrary File Upload/Read/Write/Delete (`arbitrary_file_operation`),
+     Arbitrary Options Update (`unauthorized_state_mutation`), Auth Bypass & Privilege Escalation
+     (`authentication_bypass`), RCE/LFI/Object Injection. (If the runtime explicitly states Holiday Slow-Down
+     is active, prioritize the 6 Holiday classes and tag others `DEFERRED_TO_EXPANDED_SCOPE`.)
    - NO NOISE OR COSMETIC BUGS: timestamp/log/history/transient options (`*_timestamp`, `*_log`,
      `*_history`, `_transient_*`) and notice/banner dismissals are not findings.
    - NO VACUOUS ASSERTIONS: register explicit `assertions` for every experiment.
@@ -1301,10 +1303,20 @@ class DeepResearchEngine:
                             "Use `novelty_missions` as adaptive hypotheses, not as proof. For a relay or state-machine mission, "
                             "use `workflow_plans` to preserve step order and state provenance. Do not collapse a three-step "
                             "workflow into a single endpoint probe. "
-                            "During Holiday Slow-Down (Dec 15 - Jan 15), prioritize probes whose impact hits the 6 accepted High-Threat classes "
-                            "(Arbitrary File Upload/Read/Delete, Arbitrary Options Update, RCE, Auth Bypass to Admin, PrivEsc to Admin) — "
-                            "record SQLi/SSRF/XSS/IDOR/CSRF observations in `analysis_summary` with `DEFERRED_TO_EXPANDED_SCOPE`. "
-                            "If you discover a standalone single-step high-impact bug on a different endpoint during a workflow round, "
+                            + (
+                                "During Holiday Slow-Down (Dec 15 - Jan 15), prioritize probes whose impact hits the 6 accepted High-Threat classes "
+                                "(Arbitrary File Upload/Read/Delete, Arbitrary Options Update, RCE, Auth Bypass to Admin, PrivEsc to Admin) — "
+                                "record SQLi/SSRF/XSS/IDOR/CSRF observations in `analysis_summary` with `DEFERRED_TO_EXPANDED_SCOPE`. "
+                                if self._is_holiday_slowdown()
+                                else
+                                "FULL WORDFENCE SCOPE ACTIVE (all bugs saved to submit after Jan 15 if non-Holiday): "
+                                "PROPOSE AND VERIFY live Docker experiments for ANY real security bug — SQLi (`sql_structure_anomaly`), "
+                                "SSRF/Open Redirect (`open_redirect_or_ssrf`), Stored/Reflected XSS (`unescaped_output_reflection`), "
+                                "Missing Authorization/IDOR (`authorization_bypass`), Data Exposure (`unauthorized_data_exposure`), "
+                                "CSRF (`csrf_state_mutation`), File Upload/Read/Write/Delete (`arbitrary_file_operation`), "
+                                "Arbitrary Options Update (`unauthorized_state_mutation`), Auth Bypass/PrivEsc, and RCE/Deser! "
+                            )
+                            + "If you discover a standalone single-step high-impact bug on a different endpoint during a workflow round, "
                             "omit `workflow_id` (or set `\"standalone\": true`) so the orchestrator runs it in Docker immediately. "
                             "For experiments targeting the scheduled multi_step_workflow, include the exact "
                             "workflow_id, a non-empty verification_spec.setup_requests containing a non-admin attacker step, at least two workflow_variants with different setup order, and a concrete "
