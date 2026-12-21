@@ -177,21 +177,23 @@ class SwampFenceOrchestrator:
         self.lab = lab_manager or DockerLabManager(self.lab_config)
         self.oracle = oracle or DeterministicOracle(self.lab)
         self.wp_org = wp_org_client or WordPressOrgClient()
+        # Never put the independent `skeptic` model into the analyst fallback pool:
+        # it breaks role separation and can be 10x+ slower on multi-tool loops.
         fallback_pool = tuple(
             dict.fromkeys(
                 m.strip()
                 for m in (
-                    self.sf_config.roles.get("skeptic", ""),
                     self.sf_config.roles.get("orchestrator", ""),
                     self.sf_config.roles.get("verifier", ""),
                 )
                 if m and m.strip()
+                and m.strip() != self.sf_config.roles.get("skeptic", "").strip()
             )
         )
         self.transport = transport or OMPHeadlessBridge(
             self.lab_config.repo_root / "cache" / "llm_cache",
             fallback_models=fallback_pool,
-            transient_retries=2,
+            transient_retries=3,
         )
         self._last_wporg_meta: dict[str, Any] = {}
 

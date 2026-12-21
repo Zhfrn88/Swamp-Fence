@@ -399,7 +399,7 @@ class OMPHeadlessBridge:
             selector = str(getattr(model, "selector", ""))
             low = selector.lower()
             same_family = 0 if cls._model_family_key(selector) == family else 1
-            preferred_gateway = 0 if ("/zen/" in low or "/harbor/" in low) else 1
+            preferred_gateway = 0 if "/zen/" in low else (1 if "/harbor/" in low else 2)
             same_root = 0 if low.startswith(primary_low.split("/", 1)[0] + "/") else 1
             # Keep the stable selector order as the final tie breaker.
             return same_family, preferred_gateway, same_root, low
@@ -432,7 +432,7 @@ class OMPHeadlessBridge:
                 "model not found",
                 "unknown model",
                 "invalid model",
-                "does not exist",
+                "model does not exist",
                 "no such model",
             )
         )
@@ -571,10 +571,18 @@ class OMPHeadlessBridge:
                     time.sleep(min(6.0, 1.5 * gw_failures))
                     continue
                 if pool_idx + 1 < len(model_pool):
+                    prev_model = active_model
                     pool_idx += 1
                     active_model = model_pool[pool_idx]
                     gateway = active_model.split("/", 1)[0] if "/" in active_model else "default"
                     gw_failures = 0
+                    if stream_callback is not None:
+                        stream_callback(
+                            {
+                                "kind": "thinking",
+                                "text": f"[MODEL FALLBACK] {prev_model} -> {active_model} (err={err_msg[:120]})",
+                            }
+                        )
                     time.sleep(1.0)
                     continue
                 elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
@@ -793,10 +801,18 @@ class OMPHeadlessBridge:
                     time.sleep(min(8.0, 2.0 * gw_failures))
                     continue
                 if pool_idx + 1 < len(model_pool):
+                    prev_model = active_model
                     pool_idx += 1
                     active_model = model_pool[pool_idx]
                     gateway = active_model.split("/", 1)[0] if "/" in active_model else "default"
                     gw_failures = 0
+                    if stream_callback is not None:
+                        stream_callback(
+                            {
+                                "kind": "thinking",
+                                "text": f"[MODEL FALLBACK] {prev_model} -> {active_model} (err={err_msg[:120]})",
+                            }
+                        )
                     time.sleep(1.0)
                     continue
                 elapsed_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)

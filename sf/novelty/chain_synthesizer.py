@@ -418,9 +418,24 @@ def synthesize_multi_hop_chains(
         if sinks and not _is_housekeeping(sid):
             sym_sinks[sid] = sinks
 
-    # 3. Identify ALL unprivileged entrypoints from BOTH PKG (17) AND AST inventory (100%!)
-    # This ensures wp_ajax_nopriv, wp_lifecycle_public (init/setup_theme/template_redirect), REST,
-    # wc_ajax, cron_hook, and weak admin_page handlers are ALL seeded as chain roots!
+    # Case-insensitive index for resolving REST permission_callback symbols (e.g. Api_Base::validate_permission).
+    symbols_by_lower: dict[str, str] = {sid.lower(): sid for sid in symbols}
+
+    def _resolve_perm_symbol(perm_name: str) -> str | None:
+        raw = (perm_name or "").strip()
+        if not raw:
+            return None
+        if raw in symbols:
+            return raw
+        low = raw.lower()
+        if low in symbols_by_lower:
+            return symbols_by_lower[low]
+        return None
+
+    # 3. Identify ALL unprivileged HTTP entrypoints from BOTH PKG AND AST inventory (100%!)
+    # Internal cron hooks are kept as graph nodes for STATE_RELAY targets, NOT ranked as direct
+    # unauthenticated HTTP entrypoints. REST routes with admin-only permission_callback symbols
+    # (1-hop lookup) are promoted to `administrator` and skipped.
     entries: list[tuple[int, str, str, str]] = []
     seen_entries: set[tuple[str, str]] = set()
     for ep in ast_eps:
@@ -429,18 +444,31 @@ def synthesize_multi_hop_chains(
         cb = str(ep.get("callback") or "").strip()
         if not cb or cb not in symbols:
             continue
+        kind = str(ep.get("kind") or "").strip().lower()
+        if kind == "cron_hook":
+            continue
         route = str(ep.get("hook_or_route") or ep.get("action_name") or "")
         ep_auth = str(ep.get("default_auth") or "unknown")
-        perm_cb = str(ep.get("permission_callback") or "").strip().lower()
+        perm_cb_raw = str(ep.get("permission_callback") or "").strip()
+        perm_cb = perm_cb_raw.lower()
         if perm_cb in ("__return_true", ""):
-            if str(ep.get("kind") or "") == "rest_route":
+            if kind == "rest_route":
                 ep_auth = "unauthenticated"
+        elif kind == "rest_route":
+            perm_sym = _resolve_perm_symbol(perm_cb_raw)
+            if perm_sym is not None:
+                perm_hard_guard, _ = sym_guard.get(perm_sym, (False, []))
+                if perm_hard_guard:
+                    ep_auth = "administrator"
         auth_label, rank = _auth_tier(ep_auth, route)
         if rank <= 2 and not _is_housekeeping(f"{cb} {route}") and not _is_noise_entry(cb, route) and (cb, route) not in seen_entries:
             seen_entries.add((cb, route))
             entries.append((rank, cb, route, auth_label))
     for sid, sym in symbols.items():
         if not getattr(sym, "is_entrypoint", False):
+            continue
+        proto = str(getattr(sym, "entrypoint_protocol", "") or "").lower()
+        if "cron" in proto or "reconcile" in proto:
             continue
         route = str(getattr(sym, "entrypoint_route", "") or "")
         auth_label, rank = _auth_tier(str(getattr(sym, "default_auth", "unknown")), route)
