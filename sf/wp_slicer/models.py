@@ -78,6 +78,7 @@ class SliceReport:
     static_reduction_pct: float
     pruned_entrypoints: list[dict[str, Any]]
     slices: list[CompactSlice]
+    surface_lead_kept_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +94,7 @@ class SliceReport:
             "static_reduction_pct": round(self.static_reduction_pct, 2),
             "pruned_entrypoints": [dict(p) for p in self.pruned_entrypoints],
             "slices": [s.to_dict() for s in self.slices],
+            "surface_lead_kept_count": self.surface_lead_kept_count,
         }
 
     def save(self, out_dir: Path, symbols_map: dict[str, dict[str, Any]]) -> dict[str, str]:

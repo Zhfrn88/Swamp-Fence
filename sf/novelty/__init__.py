@@ -4,10 +4,24 @@ from __future__ import annotations
 
 from .assessor import NoveltyAssessmentResult, PostFreezeNoveltyAssessor
 from .blind_guard import BlindLeakageGuard, BlindModeViolationError
+from .lead_factory import AttackLead, LeadFactory, derive_attack_leads
+from .engine import NoveltyMission, derive_novelty_missions
+from .scheduler import NoveltyScheduler
+from .workflow_planner import WorkflowPlan, derive_workflow_plans
+from .feedback import classify_lab_observation
 
 __all__ = [
+    "AttackLead",
     "BlindLeakageGuard",
     "BlindModeViolationError",
+    "LeadFactory",
     "NoveltyAssessmentResult",
     "PostFreezeNoveltyAssessor",
+    "derive_attack_leads",
+    "NoveltyMission",
+    "derive_novelty_missions",
+    "NoveltyScheduler",
+    "WorkflowPlan",
+    "derive_workflow_plans",
+    "classify_lab_observation",
 ]

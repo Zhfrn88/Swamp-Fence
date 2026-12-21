@@ -143,6 +143,18 @@ final class SF_PluginIndex {
     /** @var array<int, array<string, mixed>> */
     public array $entrypoints = [];
 
+    /** @var array<int, array<string, mixed>> */
+    public array $hookEmitters = [];
+
+    /** @var array<int, array<string, mixed>> */
+    public array $hookListeners = [];
+
+    /** @var array<int, array<string, mixed>> */
+    public array $adminPages = [];
+
+    /** @var array<string, string> cron_hook_name => scheduling_function */
+    public array $cronHooks = [];
+
     public function registerSymbolDeclaration(string $symbolId, string $shortName): void {
         $this->knownSymbols[$symbolId] = true;
         $key = strtolower($shortName);
@@ -429,6 +441,39 @@ foreach ($phpFiles as $relPath => $fullPath) {
 
 const SF_SUPERGLOBAL_INPUTS = ['_GET', '_POST', '_REQUEST', '_FILES', '_COOKIE'];
 
+const SF_HIGH_PRIV_PR_H_CAPS = [
+    'manage_options',
+    'activate_plugins',
+    'edit_plugins',
+    'install_plugins',
+    'delete_plugins',
+    'update_plugins',
+    'edit_users',
+    'create_users',
+    'delete_users',
+    'promote_users',
+    'manage_network',
+    'manage_network_options',
+    'update_core',
+    'edit_theme_options',
+    'switch_themes',
+    'edit_others_posts',
+    'edit_others_pages',
+    'delete_others_posts',
+    'delete_others_pages',
+    'moderate_comments',
+    'manage_categories',
+    'unfiltered_html',
+    'publish_pages',
+    'edit_pages',
+    'edit_private_posts',
+    'read_private_posts',
+    'manage_woocommerce',
+    'edit_shop_orders',
+    'import',
+    'export',
+];
+
 const SF_STRONG_ADMIN_CAPS = [
     'manage_options',
     'activate_plugins',
@@ -450,7 +495,7 @@ const SF_STRONG_ADMIN_CAPS = [
 /**
  * Extract line slice from parsed file lines (1-indexed inclusive).
  */
-function sf_slice_source(SF_PluginIndex $idx, string $relFile, int $startLine, int $endLine, int $maxLines = 260): string {
+function sf_slice_source(SF_PluginIndex $idx, string $relFile, int $startLine, int $endLine, int $maxLines = 450): string {
     $lines = $idx->parsedFiles[$relFile]['lines'] ?? [];
     if (empty($lines) || $startLine < 1) {
         return '';
@@ -544,9 +589,16 @@ function sf_analyze_callable_body(
     $sinks   = [];
     $calls   = [];
     $flags   = [];
+    $nonceGenerators = [];
 
     /** @var array<string, bool> Local tracking of variables assigned from `$wpdb->prepare(...)` */
     $preparedVars = [];
+    // Narrow tracker: was this variable assigned the RESULT of a prepare()/absint()/intval() call?
+    // (A plain string literal is not a prepare result, so `$out = ''; $out .= 'css';` must never raise
+    //  POST_PREPARE_SQL_CONCAT - that used to flag every string concatenation in every function.)
+    $preparedCallVars = [];
+    /** @var array<string, string> Local tracking of `$var = new ClassName(...)` */
+    $localClassVars = [];
 
     $checkExprIsPrepare = static function (?Expr $e) use (&$preparedVars): bool {
         if ($e === null) {
@@ -610,27 +662,46 @@ function sf_analyze_callable_body(
         &$sinks,
         &$calls,
         &$flags,
+        &$nonceGenerators,
         &$preparedVars,
+        &$preparedCallVars,
+        &$localClassVars,
         $checkExprIsPrepare,
         $exprTouchesUserInput,
+        $symbolId,
+        $relFile,
         $idx,
         $ctx
     ): void {
-        // Do not descend into nested anonymous class/function/closure declarations as part of outer body
-        if ($node instanceof Expr\Closure || $node instanceof Expr\ArrowFunction || $node instanceof Stmt\Function_ || $node instanceof Stmt\Class_) {
+        // Do not descend into nested named function/class declarations, but DO descend into closures &
+        // arrow functions: `add_action('hook', function () { ... })` is the most common modern WordPress
+        // handler shape and its sinks/sources belong to the enclosing symbol.
+        if ($node instanceof Stmt\Function_ || $node instanceof Stmt\Class_) {
             return;
         }
 
         $line = $node->getStartLine();
 
-        // Track `$sql = $wpdb->prepare(...)` and invalidate on `$sql .= $raw`
+        // Track `$sql = $wpdb->prepare(...)`, `$obj = new ClassName(...)`, and invalidate on `$sql .= $raw`
         if ($node instanceof Expr\Assign && $node->var instanceof Expr\Variable && is_string($node->var->name)) {
             $vname = $node->var->name;
             $preparedVars[$vname] = $checkExprIsPrepare($node->expr);
+            $preparedCallVars[$vname] = (
+                ($node->expr instanceof Expr\MethodCall
+                    && $node->expr->name instanceof Node\Identifier
+                    && strtolower($node->expr->name->toString()) === 'prepare')
+                || ($node->expr instanceof Expr\FuncCall
+                    && $node->expr->name instanceof Node\Name
+                    && in_array(strtolower($node->expr->name->toString()), ['absint', 'intval'], true))
+            );
+            if ($node->expr instanceof Expr\New_ && $node->expr->class instanceof Node\Name) {
+                $localClassVars[$vname] = sf_resolve_name($node->expr->class, $ctx['ns'], $ctx['use'], $ctx['class']);
+            }
         } elseif ($node instanceof Expr\AssignOp\Concat && $node->var instanceof Expr\Variable && is_string($node->var->name)) {
             $vname = $node->var->name;
-            if (!empty($preparedVars[$vname]) && !$checkExprIsPrepare($node->expr)) {
+            if (!empty($preparedCallVars[$vname]) && !$checkExprIsPrepare($node->expr)) {
                 $preparedVars[$vname] = false;
+                $preparedCallVars[$vname] = false;
                 $flags['POST_PREPARE_SQL_CONCAT'] = true;
             }
         }
@@ -660,6 +731,19 @@ function sf_analyze_callable_body(
         }
 
         // 2. REST WP_REST_Request input methods (`$request->get_param(...)`)
+        if ($node instanceof Expr\MethodCall && !($node->name instanceof Node\Identifier)) {
+            // `$obj->$method()` / `$this->{$m}()` - runtime dispatch has no static call edge and no static sink,
+            // so record it explicitly instead of losing the whole path.
+            $flags['DYNAMIC_METHOD_DISPATCH'] = true;
+            if ($exprTouchesUserInput($node)) {
+                $sinks[] = [
+                    'track'        => 'code_exec',
+                    'sink'         => 'dynamic_method_call',
+                    'direct_input' => true,
+                    'line'         => $line,
+                ];
+            }
+        }
         if ($node instanceof Expr\MethodCall && $node->name instanceof Node\Identifier) {
             $mName = $node->name->toString();
             $mLow  = strtolower($mName);
@@ -734,12 +818,23 @@ function sf_analyze_callable_body(
                     'detail' => $arg0 ?? '<dynamic>',
                     'line'   => $line,
                 ];
+            } elseif ($mLow === 'extractto') {
+                $sinks[] = [
+                    'track'        => 'file_ops',
+                    'sink'         => 'ZipArchive::extractTo',
+                    'direct_input' => $exprTouchesUserInput($node),
+                    'line'         => $line,
+                ];
             }
 
             // Outgoing OOP method call edge resolution
             $targetClass = null;
-            if ($node->var instanceof Expr\Variable && $node->var->name === 'this') {
-                $targetClass = $ctx['class'];
+            if ($node->var instanceof Expr\Variable && is_string($node->var->name)) {
+                if ($node->var->name === 'this') {
+                    $targetClass = $ctx['class'];
+                } elseif (isset($localClassVars[$node->var->name])) {
+                    $targetClass = $localClassVars[$node->var->name];
+                }
             } elseif (
                 $node->var instanceof Expr\PropertyFetch
                 && $node->var->var instanceof Expr\Variable
@@ -772,30 +867,63 @@ function sf_analyze_callable_body(
             $fnRaw = $node->name->toString();
             $fnLow = strtolower(ltrim($fnRaw, '\\'));
 
+            // Record WP-Cron / Action-Scheduler target hooks so their listeners are not treated as inert
+            if (
+                in_array($fnLow, ['wp_schedule_event', 'wp_schedule_single_event', 'as_schedule_single_action', 'as_schedule_recurring_action', 'wp_next_scheduled'], true)
+                && !empty($node->args)
+            ) {
+                $cronArgIdx = in_array($fnLow, ['as_schedule_single_action', 'as_schedule_recurring_action'], true) ? 1 : 0;
+                if (isset($node->args[$cronArgIdx]) && $node->args[$cronArgIdx] instanceof Arg) {
+                    $cronHook = sf_eval_string($node->args[$cronArgIdx]->value, $idx, $ctx);
+                    if (is_string($cronHook) && $cronHook !== '') {
+                        $idx->cronHooks[$cronHook] = $fnLow;
+                    }
+                }
+            }
+
             // Register entrypoint hooks wherever `add_action` / `add_filter` / `add_shortcode` / `register_rest_route` occur
             sf_try_extract_entrypoint($node, $fnLow, $idx, $ctx);
 
-            // Capability guards
+            // Capability guards (including apply_filters('<hook>', '<default_cap>') extraction)
             if (in_array($fnLow, ['current_user_can', 'user_can', 'current_user_can_for_blog', 'is_super_admin'], true)) {
                 $capArgIdx = ($fnLow === 'user_can' || $fnLow === 'current_user_can_for_blog') ? 1 : 0;
                 $capVal = null;
+                $isFilterOverridable = false;
                 if ($fnLow === 'is_super_admin') {
                     $capVal = 'manage_network';
                 } elseif (isset($node->args[$capArgIdx]) && $node->args[$capArgIdx] instanceof Arg) {
-                    $capVal = sf_eval_string($node->args[$capArgIdx]->value, $idx, $ctx);
+                    $capExpr = $node->args[$capArgIdx]->value;
+                    $capVal = sf_eval_string($capExpr, $idx, $ctx);
+                    if (
+                        $capVal === null
+                        && $capExpr instanceof Expr\FuncCall
+                        && $capExpr->name instanceof Node\Name
+                        && strtolower(ltrim($capExpr->name->toString(), '\\')) === 'apply_filters'
+                        && isset($capExpr->args[1])
+                        && $capExpr->args[1] instanceof Arg
+                    ) {
+                        $capVal = sf_eval_string($capExpr->args[1]->value, $idx, $ctx);
+                        $isFilterOverridable = true;
+                    }
                 }
                 $enforced = !$isBareStmtExpr;
                 if (!$enforced) {
                     $flags['IGNORED_CAPABILITY_RETURN'] = true;
                 }
+                if ($isFilterOverridable) {
+                    $flags['FILTER_OVERRIDABLE_CAP'] = true;
+                }
                 $isStrong = ($capVal !== null && in_array($capVal, SF_STRONG_ADMIN_CAPS, true));
+                $isPrHigh = ($capVal !== null && in_array($capVal, SF_HIGH_PRIV_PR_H_CAPS, true));
                 $guards[] = [
-                    'kind'      => 'capability',
-                    'function'  => $fnLow,
-                    'capability'=> $capVal ?? '<dynamic>',
-                    'is_strong' => $isStrong,
-                    'enforced'  => $enforced,
-                    'line'      => $line,
+                    'kind'                  => 'capability',
+                    'function'              => $fnLow,
+                    'capability'            => $capVal ?? '<dynamic>',
+                    'is_strong'             => $isStrong,
+                    'is_pr_high'            => $isPrHigh,
+                    'is_filter_overridable' => $isFilterOverridable,
+                    'enforced'              => $enforced,
+                    'line'                  => $line,
                 ];
             }
 
@@ -869,6 +997,19 @@ function sf_analyze_callable_body(
                 }
             }
 
+            // Track where WordPress nonces are minted (helps detect subscriber/frontend nonce harvesting)
+            if (in_array($fnLow, ['wp_create_nonce', 'wp_nonce_field', 'wp_nonce_url'], true)) {
+                $nArgIdx = ($fnLow === 'wp_nonce_url') ? 1 : 0;
+                $nAct = (isset($node->args[$nArgIdx]) && $node->args[$nArgIdx] instanceof Arg)
+                    ? (sf_eval_string($node->args[$nArgIdx]->value, $idx, $ctx) ?? '<dynamic>')
+                    : '<default>';
+                $nonceGenerators[] = [
+                    'function' => $fnLow,
+                    'action'   => $nAct,
+                    'line'     => $line,
+                ];
+            }
+
             // Sensitive WordPress & PHP Sinks
             if (in_array($fnLow, ['update_option', 'add_option', 'delete_option', 'update_site_option', 'delete_site_option'], true)) {
                 $optKey = (!empty($node->args) && $node->args[0] instanceof Arg)
@@ -884,13 +1025,13 @@ function sf_analyze_callable_body(
                 if ($optKey === '<dynamic>') {
                     $flags['ARBITRARY_OPTION_KEY'] = true;
                 }
-            } elseif (in_array($fnLow, ['wp_insert_user', 'wp_create_user', 'wp_update_user', 'wp_delete_user', 'update_user_meta', 'add_user_meta', 'delete_user_meta', 'wp_set_auth_cookie', 'wp_set_current_user'], true)) {
+            } elseif (in_array($fnLow, ['wp_insert_user', 'wp_create_user', 'wp_update_user', 'wp_delete_user', 'update_user_meta', 'add_user_meta', 'delete_user_meta', 'wp_set_auth_cookie', 'wp_set_current_user', 'add_role', 'remove_role'], true)) {
                 $sinks[] = [
                     'track' => 'auth_priv_esc',
                     'sink'  => $fnLow,
                     'line'  => $line,
                 ];
-            } elseif (in_array($fnLow, ['move_uploaded_file', 'wp_handle_upload', 'wp_handle_sideload', 'file_put_contents', 'fwrite', 'unlink', 'wp_delete_file', 'rmdir', 'rename', 'copy', 'readfile'], true)) {
+            } elseif (in_array($fnLow, ['move_uploaded_file', 'wp_handle_upload', 'wp_handle_sideload', 'file_put_contents', 'fwrite', 'fopen', 'fputcsv', 'fgetcsv', 'fread', 'fgets', 'fpassthru', 'unlink', 'wp_delete_file', 'rmdir', 'rename', 'copy', 'readfile', 'chmod'], true)) {
                 $sinks[] = [
                     'track'        => 'file_ops',
                     'sink'         => $fnLow,
@@ -921,11 +1062,11 @@ function sf_analyze_callable_body(
                     'is_prepared' => false,
                     'line'        => $line,
                 ];
-            } elseif (in_array($fnLow, ['call_user_func', 'call_user_func_array', 'shell_exec', 'exec', 'system', 'passthru', 'proc_open', 'popen'], true)) {
+            } elseif (in_array($fnLow, ['call_user_func', 'call_user_func_array', 'shell_exec', 'exec', 'system', 'passthru', 'proc_open', 'popen', 'extract', 'simplexml_load_string'], true)) {
                 $arg0Static = (!empty($node->args) && $node->args[0] instanceof Arg)
                     ? sf_eval_string($node->args[0]->value, $idx, $ctx)
                     : null;
-                if ($arg0Static === null) {
+                if ($arg0Static === null || in_array($fnLow, ['extract', 'simplexml_load_string'], true)) {
                     $sinks[] = [
                         'track'        => 'code_exec',
                         'sink'         => $fnLow,
@@ -933,7 +1074,34 @@ function sf_analyze_callable_body(
                         'line'         => $line,
                     ];
                 }
-            } elseif (in_array($fnLow, ['wp_delete_post', 'wp_update_post', 'wp_insert_post', 'update_post_meta', 'delete_post_meta'], true)) {
+            } elseif (in_array($fnLow, ['do_action', 'do_action_ref_array', 'apply_filters', 'apply_filters_ref_array'], true) && !empty($node->args) && $node->args[0] instanceof Arg) {
+                $hookArg = sf_eval_string($node->args[0]->value, $idx, $ctx);
+                $isAction = (strpos($fnLow, 'do_action') === 0);
+                if ($hookArg !== null && $hookArg !== '') {
+                    $idx->hookEmitters[] = [
+                        'hook'    => $hookArg,
+                        'kind'    => $isAction ? 'action' : 'filter',
+                        'emitter' => $symbolId,
+                        'file'    => $relFile,
+                        'line'    => $line,
+                    ];
+                }
+                if ($isAction && ($hookArg === null || $exprTouchesUserInput($node->args[0]->value))) {
+                    $sinks[] = [
+                        'track'        => 'code_exec',
+                        'sink'         => 'dynamic_do_action',
+                        'direct_input' => $exprTouchesUserInput($node),
+                        'line'         => $line,
+                    ];
+                }
+            } elseif (in_array($fnLow, ['wp_remote_get', 'wp_remote_post', 'wp_remote_head', 'wp_remote_request', 'wp_safe_remote_get', 'curl_exec', 'wp_redirect', 'wp_safe_redirect'], true)) {
+                $sinks[] = [
+                    'track'        => 'ssrf_or_redirect',
+                    'sink'         => $fnLow,
+                    'direct_input' => $exprTouchesUserInput($node),
+                    'line'         => $line,
+                ];
+            } elseif (in_array($fnLow, ['wp_delete_post', 'wp_trash_post', 'wp_update_post', 'wp_insert_post', 'update_post_meta', 'delete_post_meta', 'wp_delete_attachment', 'wp_update_term', 'wp_delete_term', 'wp_update_comment', 'wp_delete_comment', 'update_comment_meta'], true)) {
                 $sinks[] = [
                     'track' => 'idor_post_mutation',
                     'sink'  => $fnLow,
@@ -1031,12 +1199,13 @@ function sf_analyze_callable_body(
         'file'       => $relFile,
         'start_line' => $startLine,
         'end_line'   => $endLine,
-        'sources'    => array_values($sources),
-        'guards'     => $guards,
-        'sinks'      => $sinks,
-        'calls'      => array_keys($calls),
-        'flags'      => array_keys($flags),
-        'code'       => sf_slice_source($idx, $relFile, $startLine, $endLine),
+        'sources'          => array_values($sources),
+        'guards'           => $guards,
+        'sinks'            => $sinks,
+        'calls'            => array_keys($calls),
+        'flags'            => array_keys($flags),
+        'nonce_generators' => $nonceGenerators,
+        'code'             => sf_slice_source($idx, $relFile, $startLine, $endLine),
     ];
 }
 
@@ -1132,7 +1301,18 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
         }
         $hook = sf_eval_string($call->args[0]->value, $idx, $ctx);
         if ($hook === null || $hook === '') {
-            return;
+            $hook = '<dynamic_hook>';
+        }
+
+        $cbSymAny = sf_resolve_wp_callback($call->args[1]->value, $idx, $ctx);
+        if ($cbSymAny !== null) {
+            $idx->hookListeners[] = [
+                'hook'     => $hook,
+                'kind'     => ($fnLow === 'add_filter') ? 'filter' : 'action',
+                'callback' => $cbSymAny,
+                'file'     => $ctx['file'],
+                'line'     => $line,
+            ];
         }
 
         $epKind = null;
@@ -1172,11 +1352,30 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
         }
 
         if ($epKind === null) {
-            return;
+            // Unmapped hook: WP-Cron target, webhook, 3rd-party lifecycle (`save_post`, `authenticate`,
+            // `registration_errors`, WooCommerce, ACF, ...). Keep it in the audit surface instead of
+            // silently discarding it - these are classic unauthenticated/second-order bug carriers.
+            $epKind = ($hook === '<dynamic_hook>') ? 'dynamic_hook' : 'custom_hook';
+            $auth   = 'unknown';
         }
 
         $cbSym = sf_resolve_wp_callback($call->args[1]->value, $idx, $ctx);
         if ($cbSym === null) {
+            // Filter-injected or runtime-resolved callback: record the surface with no resolved symbol so the
+            // analyzer can keep it as an unresolved lead instead of losing the hook entirely.
+            $idx->entrypoints[] = [
+                'kind'                => $epKind,
+                'hook_or_route'       => $hook,
+                'action_name'         => $actionName,
+                'http_methods'        => ['GET', 'POST'],
+                'default_auth'        => $auth,
+                'callback'            => null,
+                'permission_callback' => null,
+                'registered_file'     => $ctx['file'],
+                'registered_line'     => $line,
+                'resolution'          => 'unresolved_callback',
+                'reachability'        => ($epKind === 'custom_hook' || $epKind === 'dynamic_hook') ? 'async_or_third_party' : 'request',
+            ];
             return;
         }
 
@@ -1190,7 +1389,42 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
             'permission_callback' => null,
             'registered_file'     => $ctx['file'],
             'registered_line'     => $line,
+            'reachability'        => ($epKind === 'custom_hook' || $epKind === 'dynamic_hook') ? 'async_or_third_party' : 'request',
         ];
+        return;
+    }
+
+    if (in_array($fnLow, ['add_menu_page', 'add_submenu_page', 'add_options_page', 'add_management_page', 'add_users_page', 'add_theme_page'], true)) {
+        $isSub = ($fnLow === 'add_submenu_page');
+        $capIdx = $isSub ? 3 : 2;
+        $slugIdx = $isSub ? 4 : 3;
+        $cbIdx = $isSub ? 5 : 4;
+        $capStr = (isset($call->args[$capIdx]) && $call->args[$capIdx] instanceof Arg) ? (sf_eval_string($call->args[$capIdx]->value, $idx, $ctx) ?? '<dynamic>') : '?';
+        $slugStr = (isset($call->args[$slugIdx]) && $call->args[$slugIdx] instanceof Arg) ? (sf_eval_string($call->args[$slugIdx]->value, $idx, $ctx) ?? '?') : '?';
+        $cbPage = (isset($call->args[$cbIdx]) && $call->args[$cbIdx] instanceof Arg) ? sf_resolve_wp_callback($call->args[$cbIdx]->value, $idx, $ctx) : null;
+        $idx->adminPages[] = [
+            'function'   => $fnLow,
+            'menu_slug'  => $slugStr,
+            'capability' => $capStr,
+            'callback'   => $cbPage,
+            'file'       => $ctx['file'],
+            'line'       => $line,
+        ];
+        if ($cbPage !== null) {
+            // Menu-page render callbacks carry the page's declared capability as their only guard.
+            $idx->entrypoints[] = [
+                'kind'                => 'admin_page',
+                'hook_or_route'       => 'admin.php?page=' . $slugStr,
+                'action_name'         => $slugStr,
+                'http_methods'        => ['GET', 'POST'],
+                'default_auth'        => in_array($capStr, ['read', 'exist', 'level_0'], true) ? 'authenticated' : 'custom_permission_callback',
+                'callback'            => $cbPage,
+                'permission_callback' => $capStr,
+                'registered_file'     => $ctx['file'],
+                'registered_line'     => $line,
+                'reachability'        => 'request',
+            ];
+        }
         return;
     }
 
@@ -1219,6 +1453,23 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
 
     if ($fnLow === 'register_block_type' && count($call->args) >= 2 && $call->args[1] instanceof Arg) {
         $blkExpr = $call->args[1]->value;
+        if (!($blkExpr instanceof Expr\Array_)) {
+            $blkName = ($call->args[0] instanceof Arg) ? (sf_eval_string($call->args[0]->value, $idx, $ctx) ?? 'dynamic/block') : 'dynamic/block';
+            $idx->entrypoints[] = [
+                'kind'                => 'gutenberg_block_dynamic',
+                'hook_or_route'       => 'block:' . $blkName,
+                'action_name'         => $blkName,
+                'http_methods'        => ['POST', 'GET'],
+                'default_auth'        => 'unknown',
+                'callback'            => null,
+                'permission_callback' => '<unknown>',
+                'registered_file'     => $ctx['file'],
+                'registered_line'     => $line,
+                'resolution'          => 'dynamic_block_config',
+                'reachability'        => 'request',
+            ];
+            return;
+        }
         if ($blkExpr instanceof Expr\Array_) {
             $blkName = ($call->args[0] instanceof Arg) ? (sf_eval_string($call->args[0]->value, $idx, $ctx) ?? 'dynamic/block') : 'dynamic/block';
             foreach ($blkExpr->items as $kv) {
@@ -1274,6 +1525,24 @@ function sf_try_extract_entrypoint(Expr\FuncCall $call, string $fnLow, SF_Plugin
                     }
                 }
             }
+        }
+
+        if (empty($routeSpecs)) {
+            // Route table built in a variable / returned by a helper: the surface exists but cannot be
+            // resolved statically. Record it as a dynamic route instead of dropping the whole registration.
+            $idx->entrypoints[] = [
+                'kind'                => 'rest_route_dynamic',
+                'hook_or_route'       => $fullRoute,
+                'action_name'         => $fullRoute,
+                'http_methods'        => ['GET', 'POST'],
+                'default_auth'        => 'unknown',
+                'callback'            => null,
+                'permission_callback' => '<unknown>',
+                'registered_file'     => $ctx['file'],
+                'registered_line'     => $line,
+                'resolution'          => 'dynamic_route_table',
+                'reachability'        => 'request',
+            ];
         }
 
         foreach ($routeSpecs as $specArr) {
@@ -1462,7 +1731,17 @@ function sf_pass2_walk(array $stmts, SF_PluginIndex $idx, array $ctx, bool $isFi
         sf_analyze_callable_body($topId, 'file_top_level', $ctx['file'], $sLine, $eLine, $topLevelExecutable, $idx, $ctx);
 
         $topRec = $idx->symbols[$topId] ?? null;
-        if ($isFileRoot && !$hasAbspathGuard && is_array($topRec) && (!empty($topRec['sinks']) || !empty($topRec['sources']))) {
+        // `uninstall.php` is only ever executed by WordPress during an administrator-initiated uninstall
+        // (WP_UNINSTALL_PLUGIN), so it is not remotely reachable and must not be reported as an
+        // unauthenticated entrypoint.
+        $isUninstallScript = (strtolower(basename((string) $ctx['file'])) === 'uninstall.php');
+        if (
+            $isFileRoot
+            && !$hasAbspathGuard
+            && !$isUninstallScript
+            && is_array($topRec)
+            && (!empty($topRec['sinks']) || !empty($topRec['sources']))
+        ) {
             $idx->entrypoints[] = [
                 'kind'                => 'direct_php_file',
                 'hook_or_route'       => $ctx['file'],
@@ -1473,6 +1752,7 @@ function sf_pass2_walk(array $stmts, SF_PluginIndex $idx, array $ctx, bool $isFi
                 'permission_callback' => null,
                 'registered_file'     => $ctx['file'],
                 'registered_line'     => $sLine,
+                'reachability'        => 'request',
             ];
         } elseif (is_array($topRec) && empty($topRec['sinks']) && empty($topRec['sources'])) {
             unset($idx->symbols[$topId]);
@@ -1489,6 +1769,38 @@ foreach ($index->parsedFiles as $relPath => $parsedMeta) {
     ], true);
 }
 
+// Reclassify listeners of WP-Cron / Action-Scheduler target hooks (`cronHooks` is only complete after every
+// file has been walked, so this runs as an order-independent post-pass).
+if (!empty($index->cronHooks)) {
+    foreach ($index->entrypoints as $epIdx => $ep) {
+        $epHook = (string) ($ep['hook_or_route'] ?? '');
+        if (($ep['kind'] ?? '') !== 'custom_hook' || !isset($index->cronHooks[$epHook])) {
+            continue;
+        }
+        $index->entrypoints[$epIdx]['kind'] = 'cron_hook';
+        $index->entrypoints[$epIdx]['default_auth'] = 'unauthenticated';
+        $index->entrypoints[$epIdx]['reachability'] = 'cron';
+        $index->entrypoints[$epIdx]['scheduled_by'] = $index->cronHooks[$epHook];
+    }
+}
+
+// Assemble cross-file Hook & Filter Trust Graph (`do_action`/`apply_filters` -> `add_action`/`add_filter`)
+$hookGraph = [];
+foreach ($index->hookEmitters as $em) {
+    $h = $em['hook'];
+    if (!isset($hookGraph[$h])) {
+        $hookGraph[$h] = ['kind' => $em['kind'], 'emitters' => [], 'listeners' => []];
+    }
+    $hookGraph[$h]['emitters'][] = $em;
+}
+foreach ($index->hookListeners as $ls) {
+    $h = $ls['hook'];
+    if (!isset($hookGraph[$h])) {
+        $hookGraph[$h] = ['kind' => $ls['kind'], 'emitters' => [], 'listeners' => []];
+    }
+    $hookGraph[$h]['listeners'][] = $ls;
+}
+
 $output = [
     'ok'                 => true,
     'plugin_root_name'   => basename($pluginRoot),
@@ -1499,6 +1811,9 @@ $output = [
     'symbol_count'       => count($index->symbols),
     'entrypoint_count'   => count($index->entrypoints),
     'entrypoints'        => $index->entrypoints,
+    'hook_graph'         => $hookGraph,
+    'admin_pages'        => $index->adminPages,
+    'cron_hooks'         => $index->cronHooks,
     'symbols'            => $index->symbols,
 ];
 

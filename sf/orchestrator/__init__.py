@@ -5,6 +5,7 @@ from __future__ import annotations
 from .config import ROLES, SwampFenceConfig, TokenBudgetPolicy
 from .discovery import OMPModel, discover_omp_models, locate_omp_binary
 from .omp_bridge import LLMResponse, LLMTransport, OMPHeadlessBridge
+from .preflight import auto_up_all, collect_doctor_report
 from .runner import PipelineRunResult, SwampFenceOrchestrator
 
 __all__ = [
@@ -17,6 +18,8 @@ __all__ = [
     "SwampFenceConfig",
     "SwampFenceOrchestrator",
     "TokenBudgetPolicy",
+    "auto_up_all",
+    "collect_doctor_report",
     "discover_omp_models",
     "locate_omp_binary",
 ]

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..scope.wordfence_eligibility import WordfenceEligibilityGate
 from ..store.ledger import STATUS_CONFIRMED
 from .cvss import CVSS31Result, derive_cvss31_for_finding
 
@@ -51,8 +52,15 @@ _INVARIANT_CWE_METADATA: dict[str, tuple[str, str, str]] = {
 }
 
 
-def compute_report_blockers(hypothesis: dict[str, Any]) -> list[str]:
-    """Return deterministic proof-gate blockers. Empty list == eligible for READY_FOR_HUMAN_REVIEW."""
+def compute_report_blockers(
+    hypothesis: dict[str, Any],
+    *,
+    cvss_base_score: float | None = None,
+    active_installs: int | None = None,
+    is_closed: bool = False,
+    holiday_slowdown: bool = False,
+) -> list[str]:
+    """Return deterministic proof-gate + Wordfence eligibility blockers. Empty list == READY_FOR_HUMAN_REVIEW."""
     blockers: list[str] = []
 
     if hypothesis.get("status") != STATUS_CONFIRMED:
@@ -61,6 +69,17 @@ def compute_report_blockers(hypothesis: dict[str, Any]) -> list[str]:
     dedup = hypothesis.get("deduplication") or {}
     if dedup.get("is_known_duplicate"):
         blockers.append("Terdeteksi tumpang-tindih dengan advisory publik Wordfence (duplikat).")
+
+    elig = WordfenceEligibilityGate.evaluate(
+        hypothesis,
+        cvss_base_score=cvss_base_score,
+        active_installs=active_installs,
+        is_closed=is_closed,
+        holiday_slowdown=holiday_slowdown,
+    )
+    if not elig.eligible:
+        for reason in elig.reasons:
+            blockers.append(f"Wordfence Eligibility ({elig.rejection_code}): {reason}")
 
     oracle = hypothesis.get("oracle") or {}
     if not oracle.get("passed"):
@@ -126,19 +145,78 @@ class DossierArtifact:
         }
 
 
+def _build_context_aware_remediation(
+    invariant: str,
+    entrypoint: dict[str, Any],
+    signals: list[str],
+    default_text: str,
+) -> str:
+    """Provide remediation tailored to endpoint kind (REST vs AJAX vs hook/addon vs SSRF/redirect)."""
+    ep_kind = str(entrypoint.get("kind") or "").lower()
+    route = str(entrypoint.get("hook_or_route") or "")
+
+    if invariant == "open_redirect_or_ssrf":
+        if any("ssrf" in s for s in signals):
+            return (
+                "Gunakan `wp_safe_remote_get()` / `wp_safe_remote_post()` atau validasi URL menggunakan "
+                "`wp_http_validate_url()`, batasi skema (`http`/`https`) dan host allowlist sebelum memanggil HTTP client."
+            )
+        return (
+            "Gunakan `wp_safe_redirect()` (atau validasi tujuan dengan `wp_validate_redirect()`) beserta allowlist host "
+            "lokal sebelum memanggil `wp_redirect()`."
+        )
+
+    if invariant == "unauthorized_state_mutation":
+        if ep_kind == "rest_route" or route.startswith("/wp-json/"):
+            return (
+                "Definisikan `permission_callback` eksplisit pada `register_rest_route()` dengan pemeriksaan kapabilitas "
+                "tingkat admin atau kepemilikan objek (`current_user_can( 'manage_options' )` atau `current_user_can( 'edit_post', $id )`) "
+                "alih-alih `__return_true` atau `is_user_logged_in()`, serta sanitasi/allowlist seluruh parameter state."
+            )
+        if any(s.startswith("custom_table_mutated:") for s in signals):
+            return (
+                "Tambahkan pemeriksaan capability eksplisit (`current_user_can( 'manage_options' )` atau capability domain) "
+                "dan validasi nonce (`check_ajax_referer()`) baik di entrypoint maupun di handler/addon target sebelum "
+                "memodifikasi tabel database custom."
+            )
+
+    return default_text
+
+
 class WordfenceDossierGenerator:
     """Renders proof-gated Markdown Triage Dossiers tailored for manual Wordfence Bug Bounty review."""
 
-    def render_markdown(self, hypothesis: dict[str, Any]) -> tuple[str, str, list[str], CVSS31Result, str]:
-        blockers = compute_report_blockers(hypothesis)
+    def render_markdown(
+        self,
+        hypothesis: dict[str, Any],
+        *,
+        active_installs: int | None = None,
+        is_closed: bool = False,
+        holiday_slowdown: bool = False,
+    ) -> tuple[str, str, list[str], CVSS31Result, str]:
+        cvss = derive_cvss31_for_finding(hypothesis)
+        blockers = compute_report_blockers(
+            hypothesis,
+            cvss_base_score=cvss.base_score,
+            active_installs=active_installs,
+            is_closed=is_closed,
+            holiday_slowdown=holiday_slowdown,
+        )
         report_status = "READY_FOR_HUMAN_REVIEW" if not blockers else "DRAFT_BLOCKED"
 
+        elig = WordfenceEligibilityGate.evaluate(
+            hypothesis,
+            cvss_base_score=cvss.base_score,
+            active_installs=active_installs,
+            is_closed=is_closed,
+            holiday_slowdown=holiday_slowdown,
+        )
+
         inv = str(hypothesis.get("violated_invariant") or "unauthorized_state_mutation")
-        cwe_id, cwe_name, remediation_text = _INVARIANT_CWE_METADATA.get(
+        cwe_id, cwe_name, default_remediation = _INVARIANT_CWE_METADATA.get(
             inv,
             ("CWE-284", "Improper Access Control", "Tambahkan validasi capability dan input sanitization."),
         )
-        cvss = derive_cvss31_for_finding(hypothesis)
 
         hyp_id = str(hypothesis.get("hypothesis_id") or "UNKNOWN")
         run_id = str(hypothesis.get("run_id") or "UNKNOWN")
@@ -150,6 +228,8 @@ class WordfenceDossierGenerator:
         vspec = hypothesis.get("verification_spec") or {}
         oracle = hypothesis.get("oracle") or {}
         oracle_detail = oracle.get("detail") or {}
+        signals = [str(s) for s in (oracle_detail.get("signals") or [])]
+        remediation_text = _build_context_aware_remediation(inv, ep, signals, default_remediation)
         p_integrity = oracle_detail.get("plugin_integrity") or {}
         attr = hypothesis.get("attribution") or {}
 
@@ -182,6 +262,7 @@ class WordfenceDossierGenerator:
                         "state_diff_signature": s_diff.get("structural_signature"),
                         "options_modified": s_diff.get("options_modified"),
                         "watched_options_changed": s_diff.get("watched_options_changed"),
+                        "custom_tables_mutated": s_diff.get("custom_tables_mutated"),
                         "user_privilege_changes": s_diff.get("user_privilege_changes"),
                         "exec_files_added": s_diff.get("exec_files_added"),
                     },
@@ -199,7 +280,9 @@ class WordfenceDossierGenerator:
             f"- **Target Plugin:** `{slug}` (Tested Version: `{ver}`)",
             f"- **Weakness (CWE):** `{cwe_id}` — {cwe_name}",
             f"- **CVSS v3.1 Score:** **{cvss.base_score} ({cvss.rating})** — `{cvss.vector}`",
-            f"- **Minimum Required Actor:** `{vspec.get('actor', 'unauthenticated')}`",
+            f"- **Minimum Required Actor:** `{vspec.get('actor', 'unauthenticated')}` (`{elig.actor_tier}`)",
+            f"- **Wordfence Eligibility Gate:** `{elig.eligibility_tier}` (`{elig.rejection_code}`)"
+            + (f" | Active Installs: `{active_installs:,}`" if active_installs is not None else ""),
             "",
         ]
 
@@ -272,9 +355,22 @@ class WordfenceDossierGenerator:
 
         return "\n".join(lines), report_status, blockers, cvss, cwe_id
 
-    def write_dossier(self, hypothesis: dict[str, Any], out_dir: Path) -> DossierArtifact:
+    def write_dossier(
+        self,
+        hypothesis: dict[str, Any],
+        out_dir: Path,
+        *,
+        active_installs: int | None = None,
+        is_closed: bool = False,
+        holiday_slowdown: bool = False,
+    ) -> DossierArtifact:
         """Render and atomically persist `<hypothesis_id>.md` into `out_dir`."""
-        md_text, report_status, blockers, cvss, cwe_id = self.render_markdown(hypothesis)
+        md_text, report_status, blockers, cvss, cwe_id = self.render_markdown(
+            hypothesis,
+            active_installs=active_installs,
+            is_closed=is_closed,
+            holiday_slowdown=holiday_slowdown,
+        )
         hyp_id = str(hypothesis["hypothesis_id"])
 
         target_dir = Path(out_dir).resolve()

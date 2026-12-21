@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
 import sqlite3
 import time
@@ -18,8 +19,9 @@ from typing import Any, Iterator
 from ..errors import ScopeViolationError, SwampFenceError
 
 ALLOWED_WORDFENCE_HOSTS = frozenset({"www.wordfence.com", "wordfence.com"})
-WORDFENCE_SCANNER_FEED_URL = "https://www.wordfence.com/api/intelligence/v2/vulnerabilities/scanner"
-WORDFENCE_PRODUCTION_FEED_URL = "https://www.wordfence.com/api/intelligence/v2/vulnerabilities/production"
+# Wordfence Intelligence v2 was retired March 9, 2026 (HTTP 410 Gone); v3 requires Bearer API key.
+WORDFENCE_SCANNER_FEED_URL = "https://www.wordfence.com/api/intelligence/v3/vulnerabilities/scanner"
+WORDFENCE_PRODUCTION_FEED_URL = "https://www.wordfence.com/api/intelligence/v3/vulnerabilities/production"
 
 # PHP version_compare special token weights (release without suffix ranks at 0)
 _SPECIAL_VERSION_WEIGHTS: dict[str, int] = {
@@ -361,15 +363,42 @@ class WordfenceAdvisoryIndex:
         payload = json.loads(raw_bytes.decode("utf-8"))
         return self.ingest_payload(payload, source_label=str(p))
 
+    def resolve_api_key(self, explicit_key: str | None = None) -> str:
+        """Resolve a Wordfence Intelligence v3 Bearer API key from arg, env, or gitignored cache file."""
+        if explicit_key and explicit_key.strip():
+            return explicit_key.strip()
+        for env_name in ("WORDFENCE_API_KEY", "SF_WORDFENCE_API_KEY"):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                return val
+        key_file = self.db_path.parent / ".wordfence_api_key"
+        if key_file.is_file():
+            saved = key_file.read_text(encoding="utf-8", errors="replace").strip()
+            if saved:
+                return saved
+        return ""
+
+    def save_api_key(self, api_key: str) -> Path:
+        """Persist a Wordfence Intelligence v3 API key locally inside gitignored cache/."""
+        clean = (api_key or "").strip()
+        if not clean:
+            raise SwampFenceError("Wordfence API key tidak boleh kosong.")
+        key_file = self.db_path.parent / ".wordfence_api_key"
+        tmp = key_file.with_suffix(".tmp")
+        tmp.write_text(clean + "\n", encoding="utf-8")
+        os.replace(tmp, key_file)
+        return key_file
+
     def sync_from_wordfence_api(
         self,
         *,
         feed_url: str = WORDFENCE_SCANNER_FEED_URL,
+        api_key: str | None = None,
         timeout_sec: float = 120.0,
         min_refresh_interval_sec: int = 3600,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Download and index the public Wordfence Intelligence v2 feed with rate-limit caching."""
+        """Download and index the Wordfence Intelligence v3 feed (Bearer auth) with rate-limit caching."""
         parsed = urllib.parse.urlsplit(feed_url)
         if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_WORDFENCE_HOSTS:
             raise ScopeViolationError(f"Feed URL di luar host resmi Wordfence: {feed_url!r}")
@@ -385,20 +414,29 @@ class WordfenceAdvisoryIndex:
                     "last_sync_epoch": last_epoch,
                 }
 
-        req = urllib.request.Request(
-            feed_url,
-            method="GET",
-            headers={
-                "User-Agent": "SwampFence-ResearchDeduplicator/0.1",
-                "Accept": "application/json",
-                "Accept-Encoding": "gzip",
-            },
-        )
+        token = self.resolve_api_key(api_key)
+        headers = {
+            "User-Agent": "SwampFence-ResearchDeduplicator/0.1",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        req = urllib.request.Request(feed_url, method="GET", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 encoding = (resp.headers.get("Content-Encoding") or "").lower()
                 raw = resp.read(200 * 1024 * 1024)
-        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise SwampFenceError(
+                    "Wordfence Intelligence v3 mewajibkan API Key gratis (HTTP 401/403). "
+                    "Buat key di https://www.wordfence.com (tab Integrations) lalu jalankan: "
+                    "`python -m sf.cli intake wf-sync --api-key <KEY>` (atau set env WORDFENCE_API_KEY)."
+                ) from exc
+            raise SwampFenceError(f"Gagal mengunduh feed Wordfence Intelligence (HTTP {exc.code}): {exc}") from exc
+        except urllib.error.URLError as exc:
             raise SwampFenceError(f"Gagal mengunduh feed Wordfence Intelligence: {exc}") from exc
 
         if encoding == "gzip" or raw[:2] == b"\x1f\x8b":

@@ -27,7 +27,8 @@ ABLATION_VARIANTS: tuple[str, ...] = (
     "slicer_multi_agent_skeptic_oracle",
 )
 
-BENCHMARK_VARIANTS: tuple[str, ...] = ABLATION_VARIANTS + ("raw_agent_direct",)
+DEEP_BENCHMARK_VARIANTS: tuple[str, ...] = ("deep_agentic_skeptic_oracle",)
+BENCHMARK_VARIANTS: tuple[str, ...] = ABLATION_VARIANTS + DEEP_BENCHMARK_VARIANTS + ("raw_agent_direct",)
 
 _RAW_AGENT_SYSTEM_PROMPT = """You are a WordPress security researcher auditing the plugin in the current directory.
 Read the source with the available tools and return exactly one JSON object. Do not use external advisories.
@@ -43,7 +44,8 @@ Required JSON shape:
   "vulnerable_file": "relative/path.php",
   "vulnerable_symbol": "Class::method",
   "vulnerable_hook_or_route": "wp_ajax_* or /wp-json/...",
-  "verification_spec": {"actor": "unauthenticated", "probe_request": {"method": "POST", "path": "/wp-admin/admin-ajax.php", "form": {}, "query": {}, "json_body": null}, "assertions": {}},
+  "workflow_id": "optional writer-state-reader workflow identifier",
+  "verification_spec": {"actor": "unauthenticated", "setup_requests": [], "probe_request": {"method": "POST", "path": "/wp-admin/admin-ajax.php", "form": {}, "query": {}, "json_body": null}, "counterfactual_control": null, "assertions": {}},
   "evidence": "short file:line explanation"
 }
 """
@@ -79,6 +81,11 @@ class VariantMetrics:
     lab_probe_rate: float = 0.0
     incomplete_rate: float = 0.0
     dossier_ready_count: int = 0
+    workflow_recovery_rate: float = 0.0
+    attacker_origin_validity_rate: float = 0.0
+    replay_out_of_order_coverage: float = 0.0
+    adaptive_pivot_rate: float = 0.0
+    novelty_localization_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +117,11 @@ class VariantMetrics:
             "lab_probe_rate": round(self.lab_probe_rate, 4),
             "incomplete_rate": round(self.incomplete_rate, 4),
             "dossier_ready_count": self.dossier_ready_count,
+            "workflow_recovery_rate": round(self.workflow_recovery_rate, 4),
+            "attacker_origin_validity_rate": round(self.attacker_origin_validity_rate, 4),
+            "replay_out_of_order_coverage": round(self.replay_out_of_order_coverage, 4),
+            "adaptive_pivot_rate": round(self.adaptive_pivot_rate, 4),
+            "novelty_localization_rate": round(self.novelty_localization_rate, 4),
         }
 
 
@@ -169,6 +181,27 @@ def compute_variant_metrics(variant: str, case_rows: list[dict[str, Any]]) -> Va
         sum(1 for r in case_rows if r.get("incomplete", False)) / total_exec if total_exec else 0.0
     )
     dossier_ready_count = sum(int(r.get("dossier_ready_count", 0)) for r in case_rows)
+    workflow_rows = [r for r in case_rows if bool(r.get("workflow_required"))]
+    workflow_recovery_rate = (
+        sum(1 for r in workflow_rows if bool(r.get("workflow_recovered"))) / len(workflow_rows)
+        if workflow_rows
+        else 0.0
+    )
+    confirmed_total = sum(int(r.get("confirmed_count") or 0) for r in case_rows)
+    origin_valid_total = sum(int(r.get("attacker_origin_valid_confirmations") or 0) for r in case_rows)
+    attacker_origin_validity_rate = origin_valid_total / confirmed_total if confirmed_total else 0.0
+    replay_required = sum(max(0, int(r.get("replay_variants_required") or 0)) for r in case_rows)
+    replay_exercised = sum(int(r.get("replay_variants_exercised") or 0) for r in case_rows)
+    replay_out_of_order_coverage = replay_exercised / replay_required if replay_required else 0.0
+    pivot_opportunities = sum(int(r.get("adaptive_pivot_opportunities") or 0) for r in case_rows)
+    pivot_count = sum(int(r.get("adaptive_pivots") or 0) for r in case_rows)
+    adaptive_pivot_rate = pivot_count / pivot_opportunities if pivot_opportunities else 0.0
+    novelty_rows = [r for r in case_rows if bool(r.get("cross_component_required"))]
+    novelty_localization_rate = (
+        sum(1 for r in novelty_rows if bool(r.get("novelty_localized"))) / len(novelty_rows)
+        if novelty_rows
+        else 0.0
+    )
 
     return VariantMetrics(
         variant=variant,
@@ -197,6 +230,11 @@ def compute_variant_metrics(variant: str, case_rows: list[dict[str, Any]]) -> Va
         lab_probe_rate=lab_probe_rate,
         incomplete_rate=incomplete_rate,
         dossier_ready_count=dossier_ready_count,
+        workflow_recovery_rate=workflow_recovery_rate,
+        attacker_origin_validity_rate=attacker_origin_validity_rate,
+        replay_out_of_order_coverage=replay_out_of_order_coverage,
+        adaptive_pivot_rate=adaptive_pivot_rate,
+        novelty_localization_rate=novelty_localization_rate,
     )
 
 
@@ -285,7 +323,12 @@ class AblationEvaluator:
         }
         metric_map = {m.variant: m for m in metrics_by_variant}
         raw_metrics = metric_map.get("raw_agent_direct")
-        framework_metrics = metric_map.get("slicer_multi_agent_skeptic_oracle")
+        framework_variant_name = (
+            "deep_agentic_skeptic_oracle"
+            if "deep_agentic_skeptic_oracle" in metric_map
+            else "slicer_multi_agent_skeptic_oracle"
+        )
+        framework_metrics = metric_map.get(framework_variant_name)
         if raw_metrics is not None and framework_metrics is not None:
             strict_improvements = 0
             comparisons = {
@@ -299,6 +342,11 @@ class AblationEvaluator:
                 "schema_valid_rate_delta": framework_metrics.schema_valid_rate - raw_metrics.schema_valid_rate,
                 "lab_probe_rate_delta": framework_metrics.lab_probe_rate - raw_metrics.lab_probe_rate,
                 "incomplete_rate_delta": framework_metrics.incomplete_rate - raw_metrics.incomplete_rate,
+                "workflow_recovery_rate_delta": framework_metrics.workflow_recovery_rate - raw_metrics.workflow_recovery_rate,
+                "attacker_origin_validity_rate_delta": framework_metrics.attacker_origin_validity_rate - raw_metrics.attacker_origin_validity_rate,
+                "replay_out_of_order_coverage_delta": framework_metrics.replay_out_of_order_coverage - raw_metrics.replay_out_of_order_coverage,
+                "adaptive_pivot_rate_delta": framework_metrics.adaptive_pivot_rate - raw_metrics.adaptive_pivot_rate,
+                "novelty_localization_rate_delta": framework_metrics.novelty_localization_rate - raw_metrics.novelty_localization_rate,
             }
             if comparisons["recall_delta"] > 0:
                 strict_improvements += 1
@@ -310,7 +358,7 @@ class AblationEvaluator:
                 strict_improvements += 1
             summary_doc["framework_comparison"] = {
                 "raw_variant": "raw_agent_direct",
-                "framework_variant": "slicer_multi_agent_skeptic_oracle",
+                "framework_variant": framework_variant_name,
                 "deltas": {key: round(value, 6) for key, value in comparisons.items()},
                 "framework_tokens_per_true_positive": framework_metrics.tokens_per_true_positive,
                 "raw_tokens_per_true_positive": raw_metrics.tokens_per_true_positive,
@@ -389,6 +437,7 @@ class AblationEvaluator:
             )
 
         enable_skeptic = (variant == "slicer_multi_agent_skeptic_oracle")
+        deep_agentic = variant == "deep_agentic_skeptic_oracle"
         proj_slug = f"eval_{variant}_{entry.case_id}_r{repeat_index}"
 
         try:
@@ -397,12 +446,14 @@ class AblationEvaluator:
                 project_slug=proj_slug,
                 plugin_slug=blind.plugin_slug,
                 plugin_version=blind.plugin_version,
-                mode="benchmark" if enable_skeptic else "ablation_single",
+                mode="benchmark" if enable_skeptic or deep_agentic else "ablation_single",
                 verify_in_lab=verify_in_lab,
-                enable_skeptic=enable_skeptic,
+                enable_skeptic=enable_skeptic or deep_agentic,
                 enable_patch_diff=False,
                 use_llm_cache=(repeat_index == 1),
-                precomputed_slices=(slice_rep, sym_store),
+                precomputed_slices=None if deep_agentic else (slice_rep, sym_store),
+                depth="deep" if deep_agentic else "auto",
+                max_duration_minutes=max(1, (int(agent_timeout_sec) + 59) // 60) if deep_agentic else None,
             )
         except SwampFenceError:
             return {
@@ -452,6 +503,16 @@ class AblationEvaluator:
                 sk_true_rej += 1
 
         b_usage = res.summary.get("budget_usage") or {}
+        diagnostics = res.summary.get("diagnostics") if isinstance(res.summary.get("diagnostics"), dict) else {}
+        gt = entry.ground_truth
+        workflow_required = bool(gt and gt.requires_workflow)
+        workflow_recovered = int(diagnostics.get("workflow_experiments_accepted") or 0) > 0
+        cross_component_required = bool(gt and gt.requires_cross_component_localization)
+        novelty_localized = bool(cross_component_required and any(
+            str(record.get("root_cause_novelty") or "").startswith("NOVEL_ARCHITECTURAL")
+            for record in (res.post_freeze_novelty or [])
+            if isinstance(record, dict)
+        ))
         return {
             "variant": variant,
             "repeat_index": repeat_index,
@@ -477,6 +538,15 @@ class AblationEvaluator:
             "dossier_ready_count": sum(
                 1 for dossier in res.dossiers if dossier.get("report_status") == "READY_FOR_HUMAN_REVIEW"
             ),
+            "workflow_required": workflow_required,
+            "workflow_recovered": workflow_recovered,
+            "attacker_origin_valid_confirmations": int(diagnostics.get("attacker_origin_valid_confirmations") or 0),
+            "replay_variants_required": int(gt.requires_replay_variants) if gt else 0,
+            "replay_variants_exercised": int(diagnostics.get("replay_variants_exercised") or 0),
+            "adaptive_pivot_opportunities": int(diagnostics.get("adaptive_pivot_opportunities") or 0),
+            "adaptive_pivots": int(diagnostics.get("adaptive_pivots") or 0),
+            "cross_component_required": cross_component_required,
+            "novelty_localized": novelty_localized,
         }
 
     def _run_raw_agent_case(
@@ -504,6 +574,15 @@ class AblationEvaluator:
             "dossier_ready_count": 0,
             "valid_json": 0,
             "schema_valid": 0,
+            "workflow_required": bool(entry.ground_truth and entry.ground_truth.requires_workflow),
+            "workflow_recovered": False,
+            "attacker_origin_valid_confirmations": 0,
+            "replay_variants_required": int(entry.ground_truth.requires_replay_variants) if entry.ground_truth else 0,
+            "replay_variants_exercised": 0,
+            "adaptive_pivot_opportunities": 0,
+            "adaptive_pivots": 0,
+            "cross_component_required": bool(entry.ground_truth and entry.ground_truth.requires_cross_component_localization),
+            "novelty_localized": False,
         }
         transport = self.orchestrator.transport
         if not hasattr(transport, "ask_agentic"):
@@ -666,6 +745,10 @@ class AblationEvaluator:
         localized = bool(entry.is_vulnerable and entry.ground_truth and entry.ground_truth.matches_localization(record))
         passed = bool(oracle_result.passed)
         confirmed_count = int(passed)
+        workflow_recovered = bool(
+            payload.get("workflow_id") or payload.get("mission_id")
+        ) and bool(spec.setup_requests) and bool(spec.counterfactual_control)
+        origin_valid = int(passed and spec.actor in {"unauthenticated", "subscriber", "contributor", "author"})
         return {
             **common,
             "execution_failed": False,
@@ -677,6 +760,9 @@ class AblationEvaluator:
             "incomplete": False,
             "dossier_ready_count": 0,
             "oracle_verdict": oracle_result.verdict,
+            "workflow_recovered": workflow_recovered,
+            "attacker_origin_valid_confirmations": origin_valid,
+            "replay_variants_exercised": len(spec.workflow_variants) if workflow_recovered else 0,
         }
 
     @staticmethod
@@ -696,11 +782,11 @@ class AblationEvaluator:
         # 2. Case-level CSV for statistical tests (paired McNemar / Wilcoxon in R or Python)
         csv_path = out_dir / "eval_case_runs.csv"
         if case_rows:
-            fieldnames = list(case_rows[0].keys())
+            fieldnames = list(dict.fromkeys(key for row in case_rows for key in row.keys()))
             with csv_path.open("w", encoding="utf-8", newline="") as fp:
                 writer = csv.DictWriter(fp, fieldnames=fieldnames)
                 writer.writeheader()
-                writer.writerows(case_rows)
+                writer.writerows({key: row.get(key, "") for key in fieldnames} for row in case_rows)
 
         # 3. Publication-ready Markdown ablation table
         c_stats = summary_doc["corpus"]
@@ -739,6 +825,21 @@ class AblationEvaluator:
                     f"- Strict quality improvements: `{comparison.get('strict_quality_improvements')}`",
                     f"- Deltas: `{json.dumps(comparison.get('deltas') or {}, ensure_ascii=False, sort_keys=True)}`",
                 ]
+            )
+
+        md_lines.extend(
+            [
+                "",
+                "## Agentic novelty metrics",
+                "",
+                "| Variant | Workflow recovery | Attacker-origin validity | Replay coverage | Adaptive pivot rate | Novelty localization |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for m in metrics_list:
+            md_lines.append(
+                f"| `{m.variant}` | {m.workflow_recovery_rate:.3f} | {m.attacker_origin_validity_rate:.3f} | "
+                f"{m.replay_out_of_order_coverage:.3f} | {m.adaptive_pivot_rate:.3f} | {m.novelty_localization_rate:.3f} |"
             )
 
         md_lines.append("")

@@ -50,7 +50,15 @@ flowchart TD
 | **Bounded Multi-Agent & OMP** | `sf/orchestrator/`, `omp_ext/swamp_fence.ts`, `.omp/` | Orchestrates `@analyst` and independent cross-gateway `@skeptic` under strict token/call budgets, plus `/sf-*` interactive OMP cockpit commands. |
 | **Isolated Lab & Oracle** | `lab/`, `sf/lab/manager.py`, `sf/oracle/` | Manages hardened Docker Compose lab (`127.0.0.1:8088`, `internal: true` DB network), `sf-telemetry.php` white-box sensor, custom `$wpdb` table hashing (`capture_state.php`), counterfactual controls, `>= 2x` clean-reset replays, and unmodified-plugin SHA-256 verification. |
 | **Proof Gate & Novelty** | `sf/store/ledger.py`, `sf/novelty/` | SQLite WAL ledger with `CHECK` constraints + SHA-256 disk tamper gate (`promote_confirmed`), `BlindLeakageGuard`, `PostFreezeNoveltyAssessor`, and `lead_factory.py` — deterministic, evidence-cited attack leads derived from the target's own entrypoints/guards/sinks/cron schedule/admin pages (surfaced in the atlas as `derived_attack_leads` and via `sf leads`). |
-| **Dossier & Evaluation** | `sf/report/` (`cvss.py`, `dossier.py`), `sf/eval/` | Generates FIRST.org CVSS v3.1 `[READY_FOR_HUMAN_REVIEW]` Markdown/JSON dossiers and runs 3-variant blind ablation benchmarks (`corpus/`). |
+| **Dossier & Evaluation** | `sf/report/` (`cvss.py`, `dossier.py`), `sf/eval/` | Generates FIRST.org CVSS v3.1 `[READY_FOR_HUMAN_REVIEW]` Markdown/JSON dossiers and runs blind ablation benchmarks including a direct raw-agent baseline and the full deep agentic workflow variant (`corpus/`). |
+| **Novelty Mission Scheduler** | `sf/novelty/` (`engine.py`, `scheduler.py`) | Converts the target's state machines, cross-component flows, peer guard deviations, and dynamic boundaries into evidence-cited missions, then schedules the highest-value unexplored mission per research round. |
+| **Workflow Planner** | `sf/novelty/workflow_planner.py` | Synthesizes writer → persisted state → reader/reconciler sequences with actor, lifecycle, replay, ordering, provenance, and clean-reset dimensions for multi-step differential experiments. |
+
+### Novelty-first research loop
+
+Deep research now derives a bounded mission portfolio from the plugin itself. A mission is not a finding. It is a falsifiable investigation with source citations, actor choices, differential checks, and a counterfactual control. The scheduler prioritizes high-impact state-machine and trust-relay paths, lowers priority after repeated attempts, and records completed missions in the audit state. This keeps the agent exploring architecture-specific behavior that fixed sink lists and single-pass reviews tend to miss while preserving the deterministic Oracle and human submission gate.
+
+The workflow planner adds an explicit sequence model for cases where the write and the security impact happen in different requests or callbacks. The investigator receives the ordered steps and must preserve them when designing a benign probe. A replay, out-of-order, actor, provenance, and clean-reset comparison is required before the Oracle can treat a cross-step behavior as evidence.
 
 ---
 
@@ -97,6 +105,7 @@ Available slash commands inside OMP:
 - `/sf-run` — Run the full pipeline on the active target
 - `/sf-status` — Inspect token savings, processed slices, and `CONFIRMED_FINDING` count
 - `/sf-report` — Generate or view `[READY_FOR_HUMAN_REVIEW]` Wordfence Triage Dossiers
+- `/sf-pause`, `/sf-resume`, `/sf-steer <note>`, `/sf-stop` — supervise a background autonomous run at safe round boundaries
 
 ### 3. Headless CLI Commands
 ```powershell
@@ -110,6 +119,13 @@ python -m sf.cli hunt <plugin-slug-or-path>
 # `audit` is an alias of `deep`; either one runs the AI research rather than only preparing artifacts.
 python -m sf.cli deep <plugin-slug-or-path>
 python -m sf.cli audit <plugin-slug-or-path>
+
+# Supervised control from another terminal while `deep` or `hunt` is running
+python -m sf.cli supervisor status <project>
+python -m sf.cli supervisor pause <project>
+python -m sf.cli supervisor steer <project> --message "Inspect the queue consumer and compare it with the public writer"
+python -m sf.cli supervisor resume <project>
+python -m sf.cli supervisor stop <project>
 
 # Stage-only preparation, optionally chaining straight into the deep investigation
 python -m sf.cli stage <plugin-slug-or-path>
@@ -127,7 +143,7 @@ python -m sf.cli invariants discover .\engagements\demo\pkg\pkg.sqlite3 --only-d
 # Run 2-pass PHP AST slicer + patch-diff variant boost standalone
 python -m sf.cli slice run .\path\to\plugin.1.2.1.zip --patch-base .\path\to\plugin.1.2.0.zip --out .\engagements\demo\slices
 
-# Validate benchmark corpus & run 3-variant ablation evaluation
+# Validate benchmark corpus & run ablation evaluation
 python -m sf.cli eval stats .\corpus\manifest.example.json
 python -m sf.cli eval run .\corpus\my_frozen_corpus.json --split held_out_test --repeats 3 --out .\reports\eval
 

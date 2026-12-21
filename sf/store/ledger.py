@@ -26,10 +26,12 @@ from typing import Any, Iterator
 
 from ..errors import InvariantViolationError
 from ..oracle.evaluator import OracleResult
+from ..scope.wordfence_eligibility import WordfenceEligibilityGate
 
 STATUS_PENDING = "PENDING"
 STATUS_SKEPTIC_REJECTED = "SKEPTIC_REJECTED"
 STATUS_DUPLICATE_SKIPPED = "DUPLICATE_SKIPPED"
+STATUS_OUT_OF_SCOPE = "OUT_OF_SCOPE"
 STATUS_SPEC_INVALID = "SPEC_INVALID"
 STATUS_VERIFYING = "VERIFYING"
 STATUS_CONFIRMED = "CONFIRMED_FINDING"
@@ -41,6 +43,7 @@ ALL_HYPOTHESIS_STATUSES = (
     STATUS_PENDING,
     STATUS_SKEPTIC_REJECTED,
     STATUS_DUPLICATE_SKIPPED,
+    STATUS_OUT_OF_SCOPE,
     STATUS_SPEC_INVALID,
     STATUS_VERIFYING,
     STATUS_CONFIRMED,
@@ -86,6 +89,9 @@ class LLMCallRecord:
     cached: bool
     decision: str
     error: str = ""
+    reasoning_text: str = ""
+    tool_trace_json: str = "[]"
+    session_path: str = ""
 
 
 class EngagementStore:
@@ -98,6 +104,7 @@ class EngagementStore:
         self.slices_dir = self.engagement_dir / "slices"
         self.reports_dir = self.engagement_dir / "reports"
         self.sessions_dir = self.engagement_dir / "sessions"
+        self.traces_dir = self.engagement_dir / "traces"
         self.db_path = self.engagement_dir / "ledger.sqlite3"
         self.state_file = self.engagement_dir / "state.json"
 
@@ -108,6 +115,7 @@ class EngagementStore:
             self.slices_dir,
             self.reports_dir,
             self.sessions_dir,
+            self.traces_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -186,6 +194,9 @@ class EngagementStore:
                     cached INTEGER NOT NULL DEFAULT 0,
                     decision TEXT NOT NULL,
                     error TEXT NOT NULL DEFAULT '',
+                    reasoning_text TEXT NOT NULL DEFAULT '',
+                    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                    session_path TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (run_id) REFERENCES runs(run_id)
                 );
@@ -232,6 +243,7 @@ class EngagementStore:
                             'PENDING',
                             'SKEPTIC_REJECTED',
                             'DUPLICATE_SKIPPED',
+                            'OUT_OF_SCOPE',
                             'SPEC_INVALID',
                             'VERIFYING',
                             'CONFIRMED_FINDING',
@@ -259,6 +271,96 @@ class EngagementStore:
                 CREATE INDEX IF NOT EXISTS idx_llm_run ON llm_calls(run_id);
                 """
             )
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(llm_calls)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("reasoning_text", "TEXT NOT NULL DEFAULT ''"),
+                ("tool_trace_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("session_path", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE llm_calls ADD COLUMN {col_name} {col_ddl};")
+
+            # Migrate legacy databases whose CHECK constraint lacks 'OUT_OF_SCOPE'
+            hyp_ddl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hypotheses'"
+            ).fetchone()
+            if hyp_ddl_row and "OUT_OF_SCOPE" not in str(hyp_ddl_row["sql"]):
+                conn.executescript(
+                    """
+                    CREATE TABLE hypotheses_v3 (
+                        hypothesis_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        slice_id TEXT NOT NULL,
+                        plugin_slug TEXT NOT NULL,
+                        plugin_version TEXT NOT NULL,
+                        track TEXT NOT NULL,
+                        severity_tier TEXT NOT NULL,
+                        priority_score REAL NOT NULL,
+                        title TEXT NOT NULL,
+                        violated_invariant TEXT NOT NULL,
+                        root_cause_summary TEXT NOT NULL,
+                        entrypoint_json TEXT NOT NULL,
+                        call_chain_json TEXT NOT NULL,
+                        verification_spec_json TEXT,
+                        analyst_call_id TEXT NOT NULL,
+                        analyst_model TEXT NOT NULL,
+                        skeptic_call_id TEXT,
+                        skeptic_model TEXT,
+                        independent_skeptic INTEGER NOT NULL DEFAULT 0,
+                        skeptic_decision TEXT,
+                        skeptic_reasons_json TEXT NOT NULL DEFAULT '[]',
+                        is_known_duplicate INTEGER NOT NULL DEFAULT 0,
+                        duplicate_advisories_json TEXT NOT NULL DEFAULT '[]',
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        oracle_passed INTEGER NOT NULL DEFAULT 0,
+                        oracle_verdict TEXT,
+                        replay_count INTEGER NOT NULL DEFAULT 0,
+                        replay_consistent INTEGER NOT NULL DEFAULT 0,
+                        manifest_sha256 TEXT NOT NULL DEFAULT '',
+                        evidence_dir TEXT NOT NULL DEFAULT '',
+                        oracle_result_json TEXT,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (run_id) REFERENCES runs(run_id),
+                        FOREIGN KEY (analyst_call_id) REFERENCES llm_calls(call_id),
+                        CHECK (
+                            status IN (
+                                'PENDING',
+                                'SKEPTIC_REJECTED',
+                                'DUPLICATE_SKIPPED',
+                                'OUT_OF_SCOPE',
+                                'SPEC_INVALID',
+                                'VERIFYING',
+                                'CONFIRMED_FINDING',
+                                'SAFE_OR_BLOCKED',
+                                'INCONSISTENT_REPLAY',
+                                'ERROR'
+                            )
+                        ),
+                        CHECK (
+                            status != 'CONFIRMED_FINDING'
+                            OR (
+                                oracle_passed = 1
+                                AND replay_count >= 2
+                                AND replay_consistent = 1
+                                AND length(manifest_sha256) = 64
+                                AND is_known_duplicate = 0
+                                AND length(analyst_call_id) > 0
+                                AND length(analyst_model) > 0
+                            )
+                        )
+                    );
+                    INSERT INTO hypotheses_v3 SELECT * FROM hypotheses;
+                    DROP TABLE hypotheses;
+                    ALTER TABLE hypotheses_v3 RENAME TO hypotheses;
+                    CREATE INDEX IF NOT EXISTS idx_hyp_run ON hypotheses(run_id);
+                    CREATE INDEX IF NOT EXISTS idx_hyp_status ON hypotheses(status);
+                    """
+                )
 
     def start_run(
         self,
@@ -273,6 +375,18 @@ class EngagementStore:
     ) -> str:
         rid = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
         with self._connect() as conn:
+            # A crashed/hard-killed run can never finalize itself. Close any superseded RUNNING row for
+            # this project so the ledger never claims a dead audit is still in progress.
+            conn.execute(
+                """
+                UPDATE runs
+                   SET status = 'ERROR', finished_at = ?
+                 WHERE status = 'RUNNING'
+                   AND plugin_slug = ?
+                   AND run_id != ?
+                """,
+                (datetime.now(timezone.utc).isoformat(), plugin_slug, rid),
+            )
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -358,8 +472,8 @@ class EngagementStore:
                     call_id, run_id, slice_id, hypothesis_id, agent_role,
                     model_selector, gateway, prompt_sha256, response_sha256,
                     input_tokens, output_tokens, total_tokens, latency_ms,
-                    cached, decision, error, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cached, decision, error, reasoning_text, tool_trace_json, session_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.call_id,
@@ -378,6 +492,9 @@ class EngagementStore:
                     1 if rec.cached else 0,
                     rec.decision,
                     rec.error,
+                    rec.reasoning_text,
+                    rec.tool_trace_json,
+                    rec.session_path,
                     _utc_now_iso(),
                 ),
             )
@@ -612,10 +729,18 @@ class EngagementStore:
             )
         return self._sync_hypothesis_mirror(hypothesis_id)
 
-    def promote_confirmed(self, hypothesis_id: str, oracle_result: OracleResult) -> dict[str, Any]:
+    def promote_confirmed(
+        self,
+        hypothesis_id: str,
+        oracle_result: OracleResult,
+        *,
+        active_installs: int | None = None,
+        is_closed: bool = False,
+        holiday_slowdown: bool = False,
+    ) -> dict[str, Any]:
         """The ONLY code path capable of promoting a hypothesis to CONFIRMED_FINDING.
 
-        Enforces 6 hard cryptographic & relational invariants before committing:
+        Enforces 7 hard cryptographic, Wordfence eligibility, & relational invariants before committing:
           1. `oracle_result.hypothesis_id == hypothesis_id` and `oracle_result.passed is True`.
           2. `oracle_result.replay_count >= 2` and `oracle_result.replay_consistent is True`.
           3. `manifest.json` physically exists on disk and matches `oracle_result.manifest_sha256` (64 hex chars).
@@ -624,6 +749,8 @@ class EngagementStore:
           5. Hypothesis is NOT flagged as a known Wordfence duplicate (`is_known_duplicate == 0`).
           6. Full LLM attribution exists (`analyst_call_id` valid; and when `require_independent_skeptic` is enabled,
              `skeptic_decision == 'APPROVE_FOR_ORACLE'`, plus `skeptic_model != analyst_model` when >=2 models exist).
+          7. Candidate passes `WordfenceEligibilityGate` (rejects PR:H / Editor / Admin / custom `create_users`,
+             noise/bookkeeping mutations, vacuous empty assertions, cosmetic CSRF, & below-tier plugins).
         """
         if oracle_result.hypothesis_id != hypothesis_id:
             raise InvariantViolationError(
@@ -704,45 +831,106 @@ class EngagementStore:
                         "Independensi model @skeptic dilanggar: skeptic_model sama dengan analyst_model padahal >=2 model tersedia."
                     )
 
-            conn.execute(
-                """
-                UPDATE hypotheses
-                SET oracle_passed = 1,
-                    oracle_verdict = ?,
-                    replay_count = ?,
-                    replay_consistent = 1,
-                    manifest_sha256 = ?,
-                    evidence_dir = ?,
-                    oracle_result_json = ?,
-                    status = ?,
-                    updated_at = ?
-                WHERE hypothesis_id = ?
-                """,
-                (
-                    oracle_result.verdict,
-                    oracle_result.replay_count,
-                    oracle_result.manifest_sha256,
-                    str(ev_dir),
-                    json.dumps(oracle_result.to_dict(), ensure_ascii=False),
-                    STATUS_CONFIRMED,
-                    _utc_now_iso(),
-                    hypothesis_id,
-                ),
+            # Gate 7: Wordfence Bug Bounty Program eligibility (anti PR:H, anti-noise, anti-vacuous assertions)
+            from ..report.cvss import derive_cvss31_for_finding
+
+            calls = conn.execute(
+                "SELECT * FROM llm_calls WHERE hypothesis_id = ? ORDER BY created_at ASC",
+                (hypothesis_id,),
+            ).fetchall()
+            cand_doc = self._row_to_hypothesis_dict(hyp, [dict(c) for c in calls])
+            cand_doc["oracle"] = {
+                **(cand_doc.get("oracle") or {}),
+                "passed": True,
+                "verdict": oracle_result.verdict,
+                "replay_count": oracle_result.replay_count,
+                "replay_consistent": True,
+                "manifest_sha256": oracle_result.manifest_sha256,
+                "evidence_dir": str(ev_dir),
+                "detail": oracle_result.to_dict(),
+            }
+            cvss_est = derive_cvss31_for_finding(cand_doc)
+            elig = WordfenceEligibilityGate.evaluate(
+                cand_doc,
+                cvss_base_score=cvss_est.base_score,
+                active_installs=active_installs,
+                is_closed=is_closed,
+                holiday_slowdown=holiday_slowdown,
             )
-            confirmed_total = int(
+            elig_error: str | None = None
+            if not elig.eligible:
                 conn.execute(
-                    "SELECT COUNT(*) FROM hypotheses WHERE run_id = ? AND status = ?",
-                    (hyp["run_id"], STATUS_CONFIRMED),
-                ).fetchone()[0]
-            )
-            conn.execute(
-                "UPDATE runs SET confirmed_count = ? WHERE run_id = ?",
-                (confirmed_total, hyp["run_id"]),
-            )
-            run_id = str(hyp["run_id"])
+                    """
+                    UPDATE hypotheses
+                    SET oracle_passed = 1,
+                        oracle_verdict = ?,
+                        replay_count = ?,
+                        replay_consistent = 1,
+                        manifest_sha256 = ?,
+                        evidence_dir = ?,
+                        oracle_result_json = ?,
+                        status = ?,
+                        updated_at = ?
+                    WHERE hypothesis_id = ?
+                    """,
+                    (
+                        oracle_result.verdict,
+                        oracle_result.replay_count,
+                        oracle_result.manifest_sha256,
+                        str(ev_dir),
+                        json.dumps(oracle_result.to_dict(), ensure_ascii=False),
+                        STATUS_OUT_OF_SCOPE,
+                        _utc_now_iso(),
+                        hypothesis_id,
+                    ),
+                )
+                run_id = str(hyp["run_id"])
+                self._sync_after_ineligible_conn(conn, hypothesis_id, run_id)
+                elig_error = (
+                    f"Temuan ditolak oleh Wordfence Eligibility Gate ({elig.rejection_code}): {'; '.join(elig.reasons)}"
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE hypotheses
+                    SET oracle_passed = 1,
+                        oracle_verdict = ?,
+                        replay_count = ?,
+                        replay_consistent = 1,
+                        manifest_sha256 = ?,
+                        evidence_dir = ?,
+                        oracle_result_json = ?,
+                        status = ?,
+                        updated_at = ?
+                    WHERE hypothesis_id = ?
+                    """,
+                    (
+                        oracle_result.verdict,
+                        oracle_result.replay_count,
+                        oracle_result.manifest_sha256,
+                        str(ev_dir),
+                        json.dumps(oracle_result.to_dict(), ensure_ascii=False),
+                        STATUS_CONFIRMED,
+                        _utc_now_iso(),
+                        hypothesis_id,
+                    ),
+                )
+                confirmed_total = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM hypotheses WHERE run_id = ? AND status = ?",
+                        (hyp["run_id"], STATUS_CONFIRMED),
+                    ).fetchone()[0]
+                )
+                conn.execute(
+                    "UPDATE runs SET confirmed_count = ? WHERE run_id = ?",
+                    (confirmed_total, hyp["run_id"]),
+                )
+                run_id = str(hyp["run_id"])
 
         doc = self._sync_hypothesis_mirror(hypothesis_id)
         self.checkpoint_state(run_id)
+        if elig_error:
+            raise InvariantViolationError(elig_error)
         return doc
 
     def hypothesis_exists(self, hypothesis_id: str) -> bool:
@@ -752,6 +940,58 @@ class EngagementStore:
                 (hypothesis_id,),
             ).fetchone()
         return row is not None
+
+    @staticmethod
+    def _sync_after_ineligible_conn(conn: sqlite3.Connection, hypothesis_id: str, run_id: str) -> None:
+        confirmed_total = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM hypotheses WHERE run_id = ? AND status = ?",
+                (run_id, STATUS_CONFIRMED),
+            ).fetchone()[0]
+        )
+        conn.execute(
+            "UPDATE runs SET confirmed_count = ? WHERE run_id = ?",
+            (confirmed_total, run_id),
+        )
+
+    def mark_out_of_scope(
+        self,
+        hypothesis_id: str,
+        *,
+        reasons: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Downgrade a finding to OUT_OF_SCOPE (e.g. post-audit PR:H or non-eligible noise) and refresh counts."""
+        with self._connect() as conn:
+            hyp = conn.execute(
+                "SELECT run_id, skeptic_reasons_json FROM hypotheses WHERE hypothesis_id = ?",
+                (hypothesis_id,),
+            ).fetchone()
+            if hyp is None:
+                raise KeyError(f"Hipotesis tidak ditemukan: {hypothesis_id!r}")
+            merged_reasons = list(json.loads(str(hyp["skeptic_reasons_json"] or "[]")))
+            for r in reasons or []:
+                if r not in merged_reasons:
+                    merged_reasons.append(r)
+            conn.execute(
+                """
+                UPDATE hypotheses
+                SET status = ?,
+                    skeptic_reasons_json = ?,
+                    updated_at = ?
+                WHERE hypothesis_id = ?
+                """,
+                (
+                    STATUS_OUT_OF_SCOPE,
+                    json.dumps(merged_reasons, ensure_ascii=False),
+                    _utc_now_iso(),
+                    hypothesis_id,
+                ),
+            )
+            run_id = str(hyp["run_id"])
+            self._sync_after_ineligible_conn(conn, hypothesis_id, run_id)
+        doc = self._sync_hypothesis_mirror(hypothesis_id)
+        self.checkpoint_state(run_id)
+        return doc
 
     def mark_post_freeze_duplicate(
         self,
@@ -833,6 +1073,31 @@ class EngagementStore:
                 ).fetchall()
                 out.append(self._row_to_hypothesis_dict(r, [dict(c) for c in calls]))
         return out
+
+    def list_llm_calls(
+        self,
+        *,
+        run_id: str | None = None,
+        slice_id: str | None = None,
+        hypothesis_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM llm_calls WHERE 1=1"
+        params: list[Any] = []
+        if run_id:
+            query += " AND run_id = ?"
+            params.append(run_id)
+        if slice_id:
+            query += " AND slice_id = ?"
+            params.append(slice_id)
+        if hypothesis_id:
+            query += " AND hypothesis_id = ?"
+            params.append(hypothesis_id)
+        query += " ORDER BY created_at ASC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
 
     @staticmethod
     def _row_to_hypothesis_dict(row: sqlite3.Row, llm_calls: list[dict[str, Any]]) -> dict[str, Any]:

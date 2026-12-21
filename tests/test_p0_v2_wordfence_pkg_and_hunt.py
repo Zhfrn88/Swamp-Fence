@@ -1046,6 +1046,128 @@ class WordfenceExclusiveV2Tests(unittest.TestCase):
             self.assertEqual(mcamp.plugin_runs[0]["outcome"], "RUN_ERROR")
             self.assertEqual(mcamp.plugin_runs[1]["plugin_slug"], "good-plugin")
 
+    def test_auto_up_all_starts_stopped_docker_bootstraps_roles_syncs_wf_and_passes_doctor(self) -> None:
+        import subprocess as _sp
+        from sf.lab.manager import DockerLabManager
+        import sf.orchestrator.config as cfg_mod
+        import sf.orchestrator.preflight as pre_mod
+        from sf.orchestrator.discovery import OMPModel
+        from sf.orchestrator.preflight import auto_up_all, collect_doctor_report
+
+        with tempfile.TemporaryDirectory() as utmp:
+            uroot = Path(utmp)
+            (uroot / "lab" / "mu-plugins").mkdir(parents=True)
+            (uroot / "lab" / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (uroot / "lab" / "mu-plugins" / "sf-telemetry.php").write_text("<?php\n", encoding="utf-8")
+            (uroot / "omp_ext").mkdir()
+            (uroot / "omp_ext" / "swamp_fence.ts").write_text("export default {}\n", encoding="utf-8")
+            lab_cfg = LabConfig(repo_root=uroot)
+            wf_idx = WordfenceAdvisoryIndex(uroot / "cache" / "wordfence_index.sqlite3")
+
+            class _AutoStartLabManager(DockerLabManager):
+                def __init__(self, cfg: LabConfig) -> None:
+                    super().__init__(cfg)
+                    self.daemon_up = False
+                    self.containers_up = False
+                    self.image_present = False
+                    self.init_builds: list[bool] = []
+                    self.launch_calls = 0
+
+                def _launch_docker_backend(self) -> bool:
+                    self.launch_calls += 1
+                    self.daemon_up = True
+                    return True
+
+                def wp_image_exists(self, image_tag: str = "swamp-fence/wp-lab:0.1.0") -> bool:
+                    return self.image_present
+
+                def _run_cmd(self, argv: list[str], *, timeout: int | None = None, check: bool = True) -> _sp.CompletedProcess[str]:
+                    if argv[:2] == ["docker", "--version"]:
+                        return _sp.CompletedProcess(argv, 0, stdout="Docker version 29.0.0\n", stderr="")
+                    if "config" in argv and "--quiet" in argv:
+                        return _sp.CompletedProcess(argv, 0, stdout="", stderr="")
+                    if argv[:2] == ["docker", "info"]:
+                        rc = 0 if self.daemon_up else 1
+                        return _sp.CompletedProcess(argv, rc, stdout="29.0.0\n" if rc == 0 else "", stderr="" if rc == 0 else "daemon stopped")
+                    if "ps" in argv and "--services" in argv:
+                        out = "wp\ndb\n" if self.containers_up else ""
+                        return _sp.CompletedProcess(argv, 0, stdout=out, stderr="")
+                    raise AssertionError(f"Unexpected docker command: {argv}")
+
+                def init_lab(self, *, build: bool = True) -> dict[str, Any]:
+                    self.init_builds.append(build)
+                    self.config.ensure_env_file()
+                    self.config.actors_file.write_text(
+                        json.dumps(
+                            {
+                                "actors": {
+                                    r: {"id": i, "login": f"sf_{r}", "password": "pw", "role": r}
+                                    for i, r in enumerate(("unauthenticated", "subscriber", "contributor", "author", "editor", "administrator"))
+                                }
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    self.containers_up = True
+                    self.image_present = True
+                    return {"ok": True, "build": build}
+
+                def wp_cli(self, *wp_args: str, timeout: int = 60) -> str:
+                    return "http://127.0.0.1:8088"
+
+            mgr = _AutoStartLabManager(lab_cfg)
+            orig_discover_cfg = cfg_mod.discover_omp_models
+            orig_locate_pre = pre_mod.locate_omp_binary
+            orig_sync_wf = wf_idx.sync_from_wordfence_api
+            try:
+                cfg_mod.discover_omp_models = lambda *a, **kw: [  # type: ignore[assignment]
+                    OMPModel(provider="gwA", selector="gwA/deepseek-v4.1-flash-free", name="DS Flash", context_window=1_000_000),
+                    OMPModel(provider="gwB", selector="gwB/xiaomi-mimo-v2.6-pro-free", name="MiMo Pro", context_window=1_000_000),
+                ]
+                pre_mod.locate_omp_binary = lambda: "C:\\omp\\omp.exe"  # type: ignore[assignment]
+
+                def _fake_wf_sync(*, force: bool = False, **kw: Any) -> dict[str, Any]:
+                    return wf_idx.ingest_payload(
+                        {
+                            "adv-test": {
+                                "id": "adv-test",
+                                "title": "Sample Adv",
+                                "cve": "CVE-2025-1111",
+                                "cwe": {"id": 862, "name": "Missing Auth"},
+                                "cvss": {"score": 7.5, "rating": "High"},
+                                "software": [{"type": "plugin", "slug": "sample-plugin", "affected_versions": {}}],
+                            }
+                        },
+                        source_label="unit-test-feed",
+                    )
+
+                wf_idx.sync_from_wordfence_api = _fake_wf_sync  # type: ignore[method-assign]
+
+                # Before auto_up_all: doctor reports all_ready=False with missing_checks populated
+                pre_doc = collect_doctor_report(lab_cfg, mgr, wf_index=wf_idx)
+                self.assertFalse(pre_doc["all_ready"])
+                self.assertIn("lab.docker_daemon_running", pre_doc["missing_checks"])
+                self.assertIn("wordfence_index.empty", pre_doc["missing_checks"])
+                self.assertIn("omp.roles.analyst", pre_doc["missing_checks"])
+
+                # First auto_up_all: launches stopped Docker, builds missing image, bootstraps roles & WF index -> 100% green!
+                up_1 = auto_up_all(lab_cfg, lab_manager=mgr, wf_index=wf_idx, docker_timeout_sec=10)
+                self.assertTrue(up_1["ok"])
+                self.assertEqual(mgr.launch_calls, 1)
+                self.assertEqual(mgr.init_builds, [True])
+                self.assertTrue(up_1["doctor"]["all_ready"])
+                self.assertEqual(up_1["doctor"]["missing_checks"], [])
+
+                # Subsequent cold reboot (containers stopped, image already built): skips Dockerfile rebuild (`build=False`)!
+                mgr.containers_up = False
+                up_2 = auto_up_all(lab_cfg, lab_manager=mgr, wf_index=wf_idx, docker_timeout_sec=10)
+                self.assertTrue(up_2["ok"])
+                self.assertEqual(mgr.init_builds, [True, False])
+                self.assertTrue(up_2["doctor"]["all_ready"])
+            finally:
+                cfg_mod.discover_omp_models = orig_discover_cfg
+                pre_mod.locate_omp_binary = orig_locate_pre
+
 
 if __name__ == "__main__":
     unittest.main()

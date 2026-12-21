@@ -273,45 +273,62 @@ class WordPressOrgClient:
         updated_within_days: int | None = 180,
         page: int = 1,
         per_page: int = 50,
+        limit: int | None = None,
+        max_pages: int = 5,
     ) -> list[PluginMetadata]:
-        """Query WordPress.org plugins sorted by recent updates/popularity and filter by bounty tier."""
-        params: dict[str, str] = {
-            "action": "query_plugins",
-            "request[page]": str(max(1, int(page))),
-            "request[per_page]": str(min(100, max(1, int(per_page)))),
-            "request[fields][active_installs]": "1",
-            "request[fields][versions]": "0",
-            "request[fields][last_updated]": "1",
-            "request[fields][short_description]": "0",
-            "request[fields][sections]": "0",
-            "request[fields][icons]": "0",
-        }
-        if search.strip():
-            params["request[search]"] = search.strip()
-        else:
-            params["request[browse]"] = browse
-
-        payload = self._get_json(params)
-        raw_list = payload.get("plugins")
-        if not isinstance(raw_list, list):
-            return []
-
+        """Query WordPress.org plugins sorted by recent updates/popularity and paginate until `limit` matches."""
         now_utc = datetime.now(timezone.utc)
         out: list[PluginMetadata] = []
+        seen_slugs: set[str] = set()
+        pages_to_scan = max(1, int(max_pages)) if limit is not None else 1
+        effective_per_page = 100 if limit is not None else min(100, max(1, int(per_page)))
 
-        for item in raw_list:
-            if not isinstance(item, dict) or not item.get("slug"):
-                continue
-            meta = PluginMetadata.from_wporg_json(item)
-            if meta.active_installs < min_installs:
-                continue
-            if max_installs is not None and meta.active_installs > max_installs:
-                continue
-            if updated_within_days is not None:
-                dt = _parse_wporg_date(meta.last_updated)
-                if dt is not None and (now_utc - dt).days > updated_within_days:
+        for cur_page in range(max(1, int(page)), max(1, int(page)) + pages_to_scan):
+            params: dict[str, str] = {
+                "action": "query_plugins",
+                "request[page]": str(cur_page),
+                "request[per_page]": str(effective_per_page),
+                "request[fields][active_installs]": "1",
+                "request[fields][versions]": "0",
+                "request[fields][last_updated]": "1",
+                "request[fields][short_description]": "0",
+                "request[fields][sections]": "0",
+                "request[fields][icons]": "0",
+            }
+            search_clean = (search or "").strip()
+            if search_clean:
+                params["request[search]"] = search_clean
+            else:
+                params["request[browse]"] = browse
+
+            payload = self._get_json(params)
+            raw_list = payload.get("plugins")
+            if not isinstance(raw_list, list) or not raw_list:
+                break
+
+            for item in raw_list:
+                if not isinstance(item, dict) or not item.get("slug"):
                     continue
-            out.append(meta)
+                meta = PluginMetadata.from_wporg_json(item)
+                if meta.slug in seen_slugs:
+                    continue
+                seen_slugs.add(meta.slug)
+                if meta.active_installs < min_installs:
+                    continue
+                if max_installs is not None and meta.active_installs > max_installs:
+                    continue
+                if updated_within_days is not None:
+                    dt = _parse_wporg_date(meta.last_updated)
+                    if dt is not None and (now_utc - dt).days > updated_within_days:
+                        continue
+                out.append(meta)
+                if limit is not None and len(out) >= limit:
+                    return out
+
+            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            total_pages = int(info.get("pages") or 0)
+            if total_pages and cur_page >= total_pages:
+                break
 
         return out
 
@@ -379,3 +396,122 @@ class WordPressOrgClient:
             raise IntakeError(f"Gagal mengunduh {dl_url}: {exc}") from exc
 
         return final_path, hasher.hexdigest()
+
+
+_PLUGIN_HEADER_VER_RE = re.compile(r"^\s*(?:\*\s*)?Version:\s*([A-Za-z0-9._-]+)", re.IGNORECASE | re.MULTILINE)
+
+
+def detect_plugin_version_from_source(source_dir: Path) -> str | None:
+    """Inspect top-level PHP headers in a staged WordPress plugin directory to recover its exact Version string."""
+    root = Path(source_dir)
+    if not root.is_dir():
+        return None
+    php_candidates = sorted(
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".php"),
+        key=lambda p: (0 if p.stem == root.name else 1, p.name),
+    )
+    for php_file in php_candidates[:12]:
+        try:
+            head = php_file.read_text(encoding="utf-8", errors="replace")[:8192]
+        except OSError:
+            continue
+        if "Plugin Name:" not in head and "plugin name:" not in head.lower():
+            continue
+        m = _PLUGIN_HEADER_VER_RE.search(head)
+        if m:
+            return m.group(1).strip()
+
+    readme = root / "readme.txt"
+    if readme.is_file():
+        try:
+            rtext = readme.read_text(encoding="utf-8", errors="replace")[:4096]
+            m = re.search(r"^\s*Stable tag:\s*([A-Za-z0-9._-]+)", rtext, re.IGNORECASE | re.MULTILINE)
+            if m and m.group(1).lower() != "trunk":
+                return m.group(1).strip()
+        except OSError:
+            pass
+    return None
+
+
+def classify_bounty_viability(
+    active_installs: int | None,
+    *,
+    known_advisories_count: int = 0,
+    is_closed: bool = False,
+) -> dict[str, Any]:
+    """Summarize Wordfence Bug Bounty tier & duplicate competition saturation (strictly without leaking CVEs)."""
+    if is_closed:
+        return {
+            "scope_tier": "OUT_OF_SCOPE_CLOSED",
+            "eligible": False,
+            "recommendation": "SKIP_CLOSED_PLUGIN",
+        }
+    if active_installs is None:
+        return {
+            "scope_tier": "UNKNOWN_INSTALLS",
+            "eligible": True,
+            "recommendation": "VERIFY_WPORG_INSTALLS_BEFORE_SUBMIT",
+        }
+    if active_installs < 25:
+        tier = "OUT_OF_SCOPE_BELOW_25"
+        eligible = False
+    elif active_installs < 500:
+        tier = "HIGH_THREAT_ONLY_25_TO_499"
+        eligible = True
+    elif active_installs < 50_000:
+        tier = "COMMON_DANGEROUS_SWEET_SPOT_500_TO_49K"
+        eligible = True
+    else:
+        tier = "POPULAR_ALL_IN_SCOPE_50K_PLUS"
+        eligible = True
+
+    if not eligible:
+        rec = "SKIP_BELOW_THRESHOLD"
+    elif known_advisories_count >= 15:
+        rec = "HIGH_COMPETITION_OVER_AUDITED"
+    elif 1_000 <= active_installs <= 50_000 and known_advisories_count <= 5:
+        rec = "PRIME_SWEET_SPOT"
+    else:
+        rec = "ELIGIBLE"
+    return {
+        "scope_tier": tier,
+        "eligible": eligible,
+        "active_installs": active_installs,
+        "known_advisories_count": known_advisories_count,
+        "recommendation": rec,
+    }
+
+
+def save_target_meta(
+    engagement_dir: Path,
+    *,
+    plugin_slug: str,
+    plugin_version: str,
+    active_installs: int | None = None,
+    is_closed: bool = False,
+) -> Path:
+    """Persist WordPress.org/local target scope metadata (never advisories) inside the engagement directory."""
+    meta_path = Path(engagement_dir).resolve() / "target_meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "plugin_slug": plugin_slug,
+        "plugin_version": plugin_version,
+        "active_installs": active_installs,
+        "is_closed": bool(is_closed),
+    }
+    tmp = meta_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, meta_path)
+    return meta_path
+
+
+def load_target_meta(engagement_dir: Path) -> dict[str, Any]:
+    """Read persisted `target_meta.json` if available, returning empty dict otherwise."""
+    meta_path = Path(engagement_dir).resolve() / "target_meta.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}

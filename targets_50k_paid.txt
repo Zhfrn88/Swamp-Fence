@@ -1,0 +1,13 @@
+# Swamp Fence — Curated 10 Standalone WordPress.org Targets (>= 50,000 Active Installs)
+# Verified: >= 50K installs (Standard Paid Tier), no external VDP exclusion, 0 current-version CVEs,
+# PHP 8.2 Docker activation + /wp-login.php + /wp-json/ HTTP 200 live-verified on sf-lab-wp.
+simple-history
+popup-builder-block
+members
+wp-carousel-free
+loginpress
+backuply
+nextend-facebook-connect
+user-menus
+folders
+eps-301-redirects

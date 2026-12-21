@@ -196,6 +196,32 @@ class PhpAstRunner:
 
         saved_paths: dict[str, str] | None = None
         if out_dir is not None:
-            saved_paths = report.save(Path(out_dir), ast_inv.get("symbols") or {})
+            out_path = Path(out_dir)
+            saved_paths = report.save(out_path, ast_inv.get("symbols") or {})
+            atlas = {
+                "plugin_slug": resolved_slug,
+                "php_files_scanned": ast_inv.get("php_files_scanned"),
+                "entrypoints": ast_inv.get("entrypoints") or [],
+                "pruned_entrypoints": report.pruned_entrypoints,
+                "symbols_meta": {
+                    sid: {
+                        "kind": rec.get("kind"),
+                        "class": rec.get("class"),
+                        "file": rec.get("file"),
+                        "start_line": rec.get("start_line"),
+                        "end_line": rec.get("end_line"),
+                        "sources": rec.get("sources") or [],
+                        "guards": rec.get("guards") or [],
+                        "sinks": rec.get("sinks") or [],
+                        "calls": rec.get("calls") or [],
+                        "flags": rec.get("flags") or [],
+                        "nonce_generators": rec.get("nonce_generators") or [],
+                    }
+                    for sid, rec in (ast_inv.get("symbols") or {}).items()
+                },
+            }
+            atlas_file = out_path / "ast_surface_meta.json"
+            atlas_file.write_text(json.dumps(atlas, indent=2, ensure_ascii=False), encoding="utf-8")
+            saved_paths["ast_surface_meta_path"] = str(atlas_file)
 
         return report, saved_paths

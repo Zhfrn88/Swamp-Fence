@@ -12,6 +12,38 @@ from typing import Any
 from ..errors import TelemetryError
 
 
+def _token_outside_string_literal(sql: str, token: str) -> bool:
+    """Return True when `token` occurs in `sql` outside any single/double-quoted literal.
+
+    A value substituted by `$wpdb->prepare()` always lands inside a quoted literal (or is cast for
+    `%d`), so an occurrence *outside* quotes proves raw concatenation - which is what allows numeric,
+    `ORDER BY`, and other quote-free injection payloads to be detected.
+    """
+    if not token:
+        return False
+    i = 0
+    n = len(sql)
+    quote = ""
+    while i < n:
+        ch = sql[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if sql.startswith(token, i):
+            return True
+        i += 1
+    return False
+
+
 @dataclass(frozen=True)
 class RequestTrace:
     """Structured white-box execution trace emitted by `sf-telemetry.php`."""
@@ -33,6 +65,9 @@ class RequestTrace:
     php_errors: list[dict[str, Any]]
     fatal_error: dict[str, Any] | None
     raw: dict[str, Any] = field(repr=False)
+    outbound_http: list[dict[str, Any]] = field(default_factory=list)
+    redirects: list[dict[str, Any]] = field(default_factory=list)
+    emails: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RequestTrace:
@@ -57,6 +92,9 @@ class RequestTrace:
             php_errors=list(data.get("php_errors") or []),
             fatal_error=data.get("fatal_error") if isinstance(data.get("fatal_error"), dict) else None,
             raw=data,
+            outbound_http=list(data.get("outbound_http") or []),
+            redirects=list(data.get("redirects") or []),
+            emails=list(data.get("emails") or []),
         )
 
     def plugin_capability_checks(self, plugin_slug: str | None = None) -> list[dict[str, Any]]:
@@ -141,8 +179,106 @@ class RequestTrace:
                     scrubbed = sql_text.replace(escaped_bs, "").replace(escaped_dbl, "")
                     if token in scrubbed:
                         signals.append(f"unescaped_double_quote_in_sql@{loc}")
+                elif _token_outside_string_literal(sql_text, token):
+                    # Quote-free payloads (numeric / ORDER BY / identifier context) cannot rely on quote
+                    # breakout, so prove injection by the token landing outside a SQL string literal.
+                    signals.append(f"canary_token_reached_raw_sql@{loc}")
 
         return (len(signals) > 0), signals
+
+    def detect_redirect_or_ssrf(
+        self,
+        canary_urls: list[str],
+        *,
+        location_header: str = "",
+    ) -> tuple[bool, list[str]]:
+        """Detect unvalidated redirect targets or SSRF outbound HTTP invocations matching canary URLs."""
+        signals: list[str] = []
+        clean_canaries = [str(u).strip() for u in canary_urls if str(u).strip()]
+        if not clean_canaries:
+            return False, signals
+
+        for redir in self.redirects:
+            loc = str(redir.get("location") or "")
+            for c in clean_canaries:
+                if c in loc:
+                    caller = redir.get("caller") or {}
+                    where = f"{caller.get('file', '?')}:{caller.get('line', 0)}" if isinstance(caller, dict) else "?"
+                    signals.append(f"wp_redirect_canary@{where}:{loc[:120]}")
+
+        if location_header:
+            for c in clean_canaries:
+                if c in location_header:
+                    signals.append(f"http_location_header_canary:{location_header[:120]}")
+
+        for hreq in self.outbound_http:
+            url = str(hreq.get("url") or "")
+            for c in clean_canaries:
+                if c in url:
+                    caller = hreq.get("caller") or {}
+                    where = f"{caller.get('file', '?')}:{caller.get('line', 0)}" if isinstance(caller, dict) else "?"
+                    signals.append(f"outbound_ssrf_canary@{where}:{url[:120]}")
+
+        return (len(signals) > 0), signals
+
+    def compact_feedback_summary(self, *, plugin_slug: str = "") -> dict[str, Any]:
+        """Compact, actionable white-box trace summary for iterative AI hypothesis refinement."""
+        cap_summary = [
+            {
+                "cap": c.get("requested_cap"),
+                "granted": bool(c.get("granted")),
+                "where": (
+                    f"{c['caller'].get('file')}:{c['caller'].get('line')}"
+                    if isinstance(c.get("caller"), dict)
+                    else "core"
+                ),
+            }
+            for c in self.capability_checks[:20]
+        ]
+        nonce_summary = [
+            {
+                "source": n.get("source"),
+                "action": n.get("action"),
+                "present": bool(n.get("nonce_present")),
+                "valid": bool(n.get("valid")),
+                "where": (
+                    f"{n['caller'].get('file')}:{n['caller'].get('line')}"
+                    if isinstance(n.get("caller"), dict)
+                    else "core"
+                ),
+            }
+            for n in self.nonce_checks[:15]
+        ]
+        plugin_sql = [
+            {
+                "sql": str(q.get("sql") or "")[:240],
+                "where": (
+                    f"{q['caller'].get('file')}:{q['caller'].get('line')}"
+                    if isinstance(q.get("caller"), dict)
+                    else "?"
+                ),
+            }
+            for q in self.sql_queries[:15]
+            if not plugin_slug or (isinstance(q.get("caller"), dict) and q["caller"].get("slug") == plugin_slug)
+        ]
+        return {
+            "trace_id": self.trace_id,
+            "http_status": self.http_status,
+            "route": self.route,
+            "actor_init": self.actor_init,
+            "actor_shutdown": self.actor_shutdown,
+            "capability_checks": cap_summary,
+            "nonce_checks": nonce_summary,
+            "plugin_sql_count": len(plugin_sql),
+            "plugin_sql_sample": plugin_sql[:6],
+            "db_last_error": self.db_last_error[:300],
+            "mutations": self.mutations[:20],
+            "outbound_http": self.outbound_http[:10],
+            "redirects": self.redirects[:10],
+            "emails": self.emails[:10],
+            "php_errors": self.php_errors[:8],
+            "fatal_error": self.fatal_error,
+        }
 
 
 class TelemetryReader:

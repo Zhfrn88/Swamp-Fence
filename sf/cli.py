@@ -40,6 +40,7 @@ from .orchestrator.launcher import launch_engagement_chat, launch_omp_cockpit
 from .orchestrator.preflight import auto_up_all, collect_doctor_report
 from .orchestrator.prompts import DEFAULT_LAB_FIXTURES, normalize_verification_spec_dict
 from .orchestrator.runner import SwampFenceOrchestrator
+from .orchestrator.supervisor import SupervisorControl
 from .pkg.graph_store import PKGGraphStore
 from .pkg.retriever import AdaptiveContextRetriever
 from .report.cvss import derive_cvss31_for_finding
@@ -134,6 +135,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     doc_p = sub.add_parser("doctor", help="Unified readiness check: Docker Lab + Wordfence Index + OMP Roles")
     doc_p.add_argument("--strict", action="store_true", help="Exit with code 1 if all_ready is False")
+    doc_p.add_argument(
+        "--runtime-model-check",
+        action="store_true",
+        help="Probe analyst and skeptic selectors with a minimal JSON call",
+    )
 
     omp_p = sub.add_parser("omp", help="Launch interactive OMP cockpit with /sf-* slash commands")
     omp_p.add_argument("--project", default="", help="Engagement project slug")
@@ -261,6 +267,14 @@ def _build_parser() -> argparse.ArgumentParser:
     st_p = sub.add_parser("status", help="Show live engagement telemetry, token usage, and CONFIRMED_FINDING list")
     st_p.add_argument("project", nargs="?", default="", help="Project slug (defaults to active project)")
     st_p.add_argument("--run-id", default=None, help="Specific run_id")
+
+    sup_p = sub.add_parser(
+        "supervisor",
+        help="Control a running autonomous audit without changing its deterministic proof gates",
+    )
+    sup_p.add_argument("command", choices=["status", "pause", "resume", "stop", "steer"])
+    sup_p.add_argument("project", nargs="?", default="", help="Project slug, defaults to active project")
+    sup_p.add_argument("--message", default="", help="Researcher steering note for the next round")
 
     # 1. `sf lab ...`
     lab_p = sub.add_parser("lab", help="Manage the isolated local Docker WordPress + MariaDB lab")
@@ -581,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.domain == "doctor":
-            doc_out = collect_doctor_report(cfg, lab)
+            doc_out = collect_doctor_report(cfg, lab, runtime_model_check=args.runtime_model_check)
             print(json.dumps(doc_out, indent=2, ensure_ascii=False))
             if args.strict and not doc_out["all_ready"]:
                 return 1
@@ -923,6 +937,20 @@ def main(argv: list[str] | None = None) -> int:
                 fresh=args.fresh,
                 initial_prompt=args.prompt,
             )
+
+        if args.domain == "supervisor":
+            sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=False)
+            project = (args.project or sf_cfg.active_project).strip()
+            if not project:
+                raise SwampFenceError("Project aktif belum tersedia untuk supervisor control.")
+            store = EngagementStore.for_project(cfg.repo_root, project)
+            control = SupervisorControl(store.traces_dir)
+            if args.command == "status":
+                print(json.dumps(control.read_status(), indent=2, ensure_ascii=False))
+            else:
+                path = control.publish(args.command, text=args.message)
+                print(json.dumps({"ok": True, "command": args.command, "control_file": str(path)}, indent=2, ensure_ascii=False))
+            return 0
 
         if args.domain == "explain":
             sf_cfg = SwampFenceConfig.load_or_bootstrap(cfg.repo_root, auto_discover=False)

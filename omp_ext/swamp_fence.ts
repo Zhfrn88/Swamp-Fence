@@ -6,7 +6,7 @@
  * Wordfence duplicate checks, per-role model selection, autonomous AST+Oracle hunting,
  * and live token/finding status without leaving OMP.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -40,14 +40,89 @@ async function runSF(
   }
 }
 
+async function runSFStream(
+  args: string[],
+  ctx: any,
+  timeoutMs = 3 * 60 * 60_000,
+): Promise<{ ok: boolean; out: string }> {
+  const cmd = sfPython();
+  const argv = ["-m", "sf.cli", ...args];
+  return new Promise((resolve) => {
+    const child = spawn(cmd, argv, {
+      cwd: sfRoot(),
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderrBuf = "";
+    let lastStatusPush = 0;
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const txt = String(chunk);
+      stderrBuf += txt;
+      const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const lastLine = lines[lines.length - 1];
+      if (lastLine) {
+        const now = Date.now();
+        ctx?.ui?.setStatus?.("swamp-fence", lastLine.slice(0, 140));
+        if (now - lastStatusPush >= 20_000 || lastLine.includes("[CONFIRMED FINDING]") || lastLine.includes("[ROUND ")) {
+          lastStatusPush = now;
+          ctx?.ui?.notify?.(lines.slice(-4).join("\n").slice(0, 1200), "info");
+        }
+      }
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, out: String(err?.message || err) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      ctx?.ui?.setStatus?.("swamp-fence", "");
+      const out = (stdout || stderrBuf || "(done)").trim();
+      resolve({ ok: code === 0, out });
+    });
+  });
+}
+
 function splitArgs(raw: string): string[] {
   const matches = (raw || "").match(/(?:[^\s"]+|"[^"]*")+/g) || [];
   return matches.map((s) => s.replace(/^"(.*)"$/, "$1"));
 }
 
+function syncProjectFromJson(rawOut: string): void {
+  try {
+    const parsed = JSON.parse(rawOut);
+    const proj = String(parsed?.active_project || parsed?.project_slug || "").trim();
+    if (proj) {
+      process.env.SF_PROJECT = proj;
+    }
+  } catch {
+    // Non-JSON or multiline output; keep existing env
+  }
+}
+
 export default async function (pi: any) {
   const register = pi?.registerCommand?.bind(pi);
   if (!register) return;
+
+  register("sf-up", {
+    description: "Auto-run-all 1 perintah: nyalakan Docker, lab WP, sync Wordfence, bootstrap role OMP hingga doctor 100% siap",
+    async handler(args: string, ctx: any) {
+      const tokens = splitArgs(args);
+      ctx?.ui?.notify?.("Swamp Fence memulai auto-up (Docker + Lab + Wordfence Sync + OMP Roles)...", "info");
+      const res = await runSF(["up", ...tokens], 10 * 60_000);
+      ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+    },
+  });
 
   register("sf-doctor", {
     description: "Periksa kesiapan Docker WP Lab, indeks Wordfence SQLite, dan role model OMP",
@@ -132,7 +207,7 @@ export default async function (pi: any) {
   });
 
   register("sf-intake", {
-    description: "Cari kandidat plugin WordPress.org bernilai bounty (mis. /sf-intake --min-installs 10000 --limit 15)",
+    description: "Cari kandidat plugin WordPress.org Standard Paid Tier (default >=50,000 installs, mis. /sf-intake --min-installs 50000 --limit 25)",
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
       const res = await runSF(["intake", "search", ...tokens], 45_000);
@@ -150,57 +225,135 @@ export default async function (pi: any) {
         return;
       }
       const res = await runSF(["target", ...tokens], 45_000);
+      if (res.ok) syncProjectFromJson(res.out);
       ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-stage", {
+    description: "Stage source plugin, install unmodified ke WP Docker lab, & buat blind attack_surface_atlas.json (/sf-stage <slug_or_zip>)",
+    async handler(args: string, ctx: any) {
+      const tokens = splitArgs(args);
+      ctx?.ui?.notify?.("Swamp Fence men-stage plugin & menginstal ke Docker WP lab...", "info");
+      const res = await runSF(["stage", ...tokens], 180_000);
+      if (res.ok) syncProjectFromJson(res.out);
+      ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
     },
   });
 
   register("sf-run", {
-    description: "Jalankan pipeline otonom pada 1 target aktif (Intake -> PKG/AST Slicer -> @analyst -> @skeptic -> Docker Oracle)",
+    description: "Jalankan pipeline pada 1 target aktif (`deep` multi-turn default, atau tambah `--depth quick`)",
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
-      ctx?.ui?.notify?.("Swamp Fence memulai eksekusi pipeline otonom...", "info");
-      const res = await runSF(["run", ...tokens], 30 * 60_000);
-      ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+      ctx?.ui?.notify?.("Swamp Fence memulai investigasi target dengan streaming progres...", "info");
+      const res = await runSFStream(["run", ...tokens], ctx, 3 * 60 * 60_000);
+      ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-deep", {
+    description: "Deep Zero-Day Research interaktif (`--2h` untuk audit minimal 2 jam penuh dengan tool read/grep/glob + Docker feedback)",
+    async handler(args: string, ctx: any) {
+      let tokens = splitArgs(args);
+      if (tokens.length === 0) {
+        const selectFn = ctx?.ui?.select?.bind(ctx.ui);
+        if (selectFn) {
+          const picked = await selectFn("Pilih mode Deep Zero-Day Research pada target aktif:", [
+            "1. Deep Marathon (>= 2 Jam / full 7 tracks + variant edge probing)",
+            "2. Deep Standard (multi-turn tool audit penuh sampai 7 tracks tuntas)",
+          ]);
+          if (!picked) return;
+          tokens = String(picked).startsWith("1.") ? ["--2h", "--auto-up"] : ["--auto-up"];
+        }
+      }
+      ctx?.ui?.notify?.(`Memulai Swamp Fence Deep Zero-Day Research (${tokens.join(" ") || "deep"})...`, "info");
+      void runSFStream(["deep", ...tokens], ctx, 4 * 60 * 60_000).then((res) => {
+        ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
+      });
+      ctx?.ui?.notify?.("Deep audit berjalan di background. Gunakan /sf-status, /sf-pause, /sf-steer, atau /sf-stop tanpa memutuskan audit.", "info");
     },
   });
 
   register("sf-hunt", {
-    description: "Menu Auto-Hunt Wordfence Bug Bounty (Step 1 WP.org Search -> Blind PKG/AST -> Skeptic -> Unmodified Docker Proof)",
+    description: "Menu Auto-Hunt Wordfence Bug Bounty (Deep Multi-Turn / 2-Hour Marathon / Quick)",
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
       if (tokens.length > 0) {
         ctx?.ui?.notify?.(`Swamp Fence menjalankan Wordfence Auto-Hunt (${tokens.join(" ")})...`, "info");
-        const res = await runSF(["hunt", ...tokens], 60 * 60_000);
-        ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+        void runSFStream(["hunt", ...tokens], ctx, 4 * 60 * 60_000).then((res) => {
+          ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
+        });
+        ctx?.ui?.notify?.("Hunt berjalan di background. Gunakan /sf-status, /sf-pause, /sf-steer, atau /sf-stop.", "info");
         return;
       }
 
       const selectFn = ctx?.ui?.select?.bind(ctx.ui);
-      let huntArgs = ["hunt", "--min-installs", "1000", "--max-installs", "50000", "--max-plugins", "5"];
+      let huntArgs = [
+        "hunt",
+        "--targets-file",
+        "targets_50k_paid.txt",
+        "--continue-after-hit",
+        "--depth",
+        "deep",
+        "--auto-up",
+      ];
       if (selectFn) {
-        const tier = await selectFn("Pilih Mode Autonomous Wordfence Bug Bounty Hunting:", [
-          "1. Wordfence Sweet-Spot (1,000 - 50,000 active installs, berhenti di bug novel pertama)",
-          "2. High-Install Bounty Tier (10,000+ active installs, berhenti di bug novel pertama)",
-          "3. Popular Tier (50,000+ active installs, berhenti di bug novel pertama)",
-          "4. Hunt Target Aktif Saat Ini (/sf-target)",
+        const tier = await selectFn("Pilih Mode Autonomous Wordfence Bug Bounty Hunting (Standard Tier >=50,000 Installs):", [
+          "1. Deep Hunt 10 Target Terverifikasi >=50K (targets_50k_paid.txt, lanjut semua 10 plugin)",
+          "2. Deep Marathon 2 Jam x 10 Target >=50K (targets_50k_paid.txt, >=120 menit/plugin)",
+          "3. Deep Auto-Search WP.org >=50,000 Installs (Top 10, berhenti di hit pertama)",
+          "4. Deep Hunt Target Aktif Saat Ini (/sf-target)",
         ]);
         if (!tier) return;
         const choice = String(tier);
         if (choice.startsWith("2.")) {
-          huntArgs = ["hunt", "--min-installs", "10000", "--max-installs", "0", "--max-plugins", "5"];
+          huntArgs = ["hunt", "--targets-file", "targets_50k_paid.txt", "--continue-after-hit", "--2h", "--auto-up"];
         } else if (choice.startsWith("3.")) {
-          huntArgs = ["hunt", "--browse", "popular", "--min-installs", "50000", "--max-installs", "0", "--max-plugins", "5"];
+          huntArgs = ["hunt", "--min-installs", "50000", "--max-installs", "0", "--max-plugins", "10", "--depth", "deep", "--auto-up"];
         } else if (choice.startsWith("4.")) {
-          huntArgs = ["hunt", "--active"];
+          huntArgs = ["hunt", "--active", "--depth", "deep", "--auto-up"];
         }
       }
 
       ctx?.ui?.notify?.(
-        "Swamp Fence memulai Autonomous Wordfence Bug Hunting (Step 1 s/d terbukti di Docker tanpa ubah kode asli plugin)...",
+        "Swamp Fence memulai Deep Wordfence Bug Hunting (live streaming di status & journal)...",
         "info",
       );
-      const res = await runSF(huntArgs, 60 * 60_000);
-      ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
+      void runSFStream(huntArgs, ctx, 4 * 60 * 60_000).then((res) => {
+        ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
+      });
+      ctx?.ui?.notify?.("Hunt berjalan di background. Gunakan /sf-status, /sf-pause, /sf-steer, atau /sf-stop.", "info");
+    },
+  });
+
+  register("sf-explain", {
+    description: "Lihat reasoning model, <think>, tool calls, dan alasan dismissed/hypothesis (`/sf-explain [filter]`)",
+    async handler(args: string, ctx: any) {
+      const tokens = splitArgs(args);
+      const cliArgs = ["explain"];
+      if (tokens.length > 0 && tokens[0].startsWith("-")) {
+        cliArgs.push(...tokens);
+      } else if (tokens.length > 0) {
+        const proj = process.env.SF_PROJECT || "";
+        if (proj) {
+          cliArgs.push(proj, ...tokens);
+        } else {
+          cliArgs.push(...tokens);
+        }
+      }
+      const res = await runSF(cliArgs, 30_000);
+      ctx?.ui?.notify?.(res.out.slice(-3500), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-chat-info", {
+    description: "Tampilkan perintah resume sesi OMP interaktif untuk tanya-jawab langsung dengan sesi investigator",
+    async handler(_args: string, ctx: any) {
+      const proj = process.env.SF_PROJECT || "<project_slug>";
+      ctx?.ui?.notify?.(
+        `Untuk membuka sesi tanya-jawab interaktif yang tersambung ke memori investigasi + kode plugin + Docker lab:\npython -m sf.cli chat ${proj}`,
+        "info",
+      );
     },
   });
 
@@ -213,12 +366,63 @@ export default async function (pi: any) {
     },
   });
 
+  register("sf-pause", {
+    description: "Pause autonomous audit pada checkpoint aman",
+    async handler(_args: string, ctx: any) {
+      const res = await runSF(["supervisor", "pause"]);
+      ctx?.ui?.notify?.(res.out.slice(0, 2000), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-resume", {
+    description: "Resume autonomous audit setelah researcher memberi arahan",
+    async handler(_args: string, ctx: any) {
+      const res = await runSF(["supervisor", "resume"]);
+      ctx?.ui?.notify?.(res.out.slice(0, 2000), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-stop", {
+    description: "Stop autonomous audit dengan status yang tercatat",
+    async handler(_args: string, ctx: any) {
+      const res = await runSF(["supervisor", "stop"]);
+      ctx?.ui?.notify?.(res.out.slice(0, 2000), res.ok ? "info" : "error");
+    },
+  });
+
+  register("sf-steer", {
+    description: "Kirim pendapat researcher ke ronde investigasi berikutnya",
+    async handler(args: string, ctx: any) {
+      const note = (args || "").trim();
+      if (!note) {
+        ctx?.ui?.notify?.("Gunakan /sf-steer <arahan atau hipotesis yang ingin diperiksa>", "error");
+        return;
+      }
+      const res = await runSF(["supervisor", "steer", "--message", note]);
+      ctx?.ui?.notify?.(res.out.slice(0, 2000), res.ok ? "info" : "error");
+    },
+  });
+
   register("sf-report", {
-    description: "Generate atau tampilkan Wordfence Triage Dossier (CVSS v3.1 + bukti lab) untuk temuan terkonfirmasi",
+    description: "Generate atau tampilkan Wordfence Triage Dossier (strict: 0 temuan = tidak memaksakan report)",
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
       const subArgs = tokens.length > 0 ? ["report", "show", ...tokens] : ["report", "generate"];
       const res = await runSF(subArgs);
+      if (res.ok && tokens.length === 0) {
+        try {
+          const parsed = JSON.parse(res.out);
+          if (Number(parsed?.count || 0) === 0) {
+            ctx?.ui?.notify?.(
+              `Project '${parsed?.project || "?"}': 0 temuan yang lolos WordfenceEligibilityGate — tidak ada dossier yang dipaksakan.`,
+              "info",
+            );
+            return;
+          }
+        } catch {
+          // Fall through to raw output
+        }
+      }
       ctx?.ui?.notify?.(res.out.slice(0, 3500), res.ok ? "info" : "error");
     },
   });

@@ -61,6 +61,15 @@ final class SF_Telemetry_Sensor {
     /** @var array<int, array<string, mixed>> */
     private static $php_errors = array();
 
+    /** @var array<int, array<string, mixed>> */
+    private static $outbound_http = array();
+
+    /** @var array<int, array<string, mixed>> */
+    private static $redirects = array();
+
+    /** @var array<int, array<string, mixed>> */
+    private static $emails = array();
+
     /** @var callable|null */
     private static $prev_error_handler = null;
 
@@ -69,6 +78,9 @@ final class SF_Telemetry_Sensor {
     private const MAX_SQL_EVENTS   = 300;
     private const MAX_MUTATIONS    = 250;
     private const MAX_PHP_ERRORS   = 100;
+    private const MAX_HTTP_EVENTS  = 50;
+    private const MAX_REDIRECTS    = 20;
+    private const MAX_EMAILS       = 20;
 
     public static function boot(): void {
         $expected_secret = getenv( 'SF_LAB_SECRET' );
@@ -126,6 +138,14 @@ final class SF_Telemetry_Sensor {
 
         add_action( 'save_post', array( __CLASS__, 'on_save_post' ), 10, 3 );
         add_action( 'deleted_post', array( __CLASS__, 'on_deleted_post' ), 10, 1 );
+        add_action( 'delete_attachment', array( __CLASS__, 'on_delete_attachment' ), 10, 1 );
+        add_action( 'added_post_meta', array( __CLASS__, 'on_post_meta_change' ), 10, 4 );
+        add_action( 'updated_post_meta', array( __CLASS__, 'on_post_meta_change' ), 10, 4 );
+        add_action( 'deleted_post_meta', array( __CLASS__, 'on_post_meta_delete' ), 10, 4 );
+
+        add_filter( 'http_request_args', array( __CLASS__, 'on_http_request_args' ), 9999, 2 );
+        add_filter( 'wp_redirect', array( __CLASS__, 'on_wp_redirect' ), 9999, 2 );
+        add_filter( 'wp_mail', array( __CLASS__, 'on_wp_mail' ), 9999, 1 );
     }
 
     public static function on_init(): void {
@@ -217,11 +237,37 @@ final class SF_Telemetry_Sensor {
                 'primitive_caps' => is_array( $caps ) ? array_values( $caps ) : array(),
                 'user_id'        => ( $user instanceof WP_User ) ? (int) $user->ID : 0,
                 'granted'        => $granted,
+                // Whether the user's OWN stored/role capabilities already grant this check. `$user->allcaps`
+                // is passed to the filter by value, so a runtime grant from another `user_has_cap` filter
+                // (capability lending) never writes back here. granted=true + stored_granted=false means the
+                // capability was handed to this user at runtime rather than held by its role.
+                'stored_granted' => self::stored_capability_granted( $user, $caps ),
                 'caller'         => $caller,
             );
         }
 
         return $allcaps;
+    }
+
+    /**
+     * Whether the user's stored role capabilities (before any `user_has_cap` filter runs) grant the check.
+     *
+     * @param mixed $user WP_User passed as the 4th filter argument.
+     * @param mixed $caps Primitive capabilities the check requires.
+     * @return bool|null Null when it cannot be determined.
+     */
+    private static function stored_capability_granted( $user, $caps ) {
+        if ( ! ( $user instanceof WP_User ) || ! is_array( $caps ) || empty( $caps ) ) {
+            return null;
+        }
+
+        foreach ( $caps as $primitive_cap ) {
+            if ( empty( $user->allcaps[ $primitive_cap ] ) ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static function record_nonce_check( string $source, string $action, bool $nonce_present, $result ): void {
@@ -426,6 +472,74 @@ final class SF_Telemetry_Sensor {
         self::push_mutation( 'post_deleted', array( 'post_id' => (int) $post_id ) );
     }
 
+    public static function on_delete_attachment( $post_id ): void {
+        self::push_mutation( 'attachment_deleted', array( 'post_id' => (int) $post_id ) );
+    }
+
+    public static function on_post_meta_change( $meta_id, $object_id, $meta_key, $_meta_value ): void {
+        $key = (string) $meta_key;
+        if ( strpos( $key, '_edit_' ) === 0 ) {
+            return;
+        }
+        self::push_mutation(
+            'post_meta_upserted',
+            array(
+                'post_id'       => (int) $object_id,
+                'meta_key'      => $key,
+                'value_preview' => substr( maybe_serialize( $_meta_value ), 0, 200 ),
+            )
+        );
+    }
+
+    public static function on_post_meta_delete( $meta_ids, $object_id, $meta_key, $_meta_value ): void {
+        $key = (string) $meta_key;
+        if ( strpos( $key, '_edit_' ) === 0 ) {
+            return;
+        }
+        self::push_mutation(
+            'post_meta_deleted',
+            array(
+                'post_id'  => (int) $object_id,
+                'meta_key' => $key,
+            )
+        );
+    }
+
+    public static function on_http_request_args( $parsed_args, $url ) {
+        if ( count( self::$outbound_http ) < self::MAX_HTTP_EVENTS ) {
+            $method = is_array( $parsed_args ) && isset( $parsed_args['method'] ) ? (string) $parsed_args['method'] : 'GET';
+            self::$outbound_http[] = array(
+                'url'    => substr( (string) $url, 0, 800 ),
+                'method' => $method,
+                'caller' => self::locate_plugin_caller(),
+            );
+        }
+        return $parsed_args;
+    }
+
+    public static function on_wp_redirect( $location, $status ) {
+        if ( count( self::$redirects ) < self::MAX_REDIRECTS ) {
+            self::$redirects[] = array(
+                'location' => substr( (string) $location, 0, 800 ),
+                'status'   => (int) $status,
+                'caller'   => self::locate_plugin_caller(),
+            );
+        }
+        return $location;
+    }
+
+    public static function on_wp_mail( $atts ) {
+        if ( count( self::$emails ) < self::MAX_EMAILS && is_array( $atts ) ) {
+            $to = $atts['to'] ?? '';
+            self::$emails[] = array(
+                'to'      => substr( is_array( $to ) ? implode( ',', $to ) : (string) $to, 0, 200 ),
+                'subject' => substr( (string) ( $atts['subject'] ?? '' ), 0, 200 ),
+                'caller'  => self::locate_plugin_caller(),
+            );
+        }
+        return $atts;
+    }
+
     public static function on_php_error( int $errno, string $errstr, string $errfile = '', int $errline = 0 ): bool {
         if ( count( self::$php_errors ) < self::MAX_PHP_ERRORS ) {
             $norm_file = str_replace( '\\', '/', $errfile );
@@ -545,6 +659,9 @@ final class SF_Telemetry_Sensor {
             'db_last_error'     => substr( $db_last_error, 0, 1000 ),
             'mutations'         => self::$mutations,
             'auth_events'       => self::$auth_events,
+            'outbound_http'     => self::$outbound_http,
+            'redirects'         => self::$redirects,
+            'emails'            => self::$emails,
             'php_errors'        => self::$php_errors,
             'fatal_error'       => $fatal,
         );

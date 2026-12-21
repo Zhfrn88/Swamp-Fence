@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from ..novelty.blind_guard import BlindModeViolationError
-from .discovery import locate_omp_binary
+from .discovery import OMPDiscoveryError, discover_omp_models, locate_omp_binary
 from .launcher import repair_session_tail
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -315,6 +315,9 @@ class LLMResponse:
     thinking_text: str = ""
     tool_calls: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     session_path: str = ""
+    # Every selector tried for this turn, including a live-catalog replacement.
+    # This is intentionally additive so deterministic transports and older callers remain compatible.
+    attempted_models: tuple[str, ...] = field(default_factory=tuple)
 
 
 class LLMTransport(Protocol):
@@ -366,6 +369,63 @@ class OMPHeadlessBridge:
                 out.append(fb)
         return out
 
+    @staticmethod
+    def _model_family_key(selector: str) -> str:
+        """Build a tolerant family key for matching a stale selector to the live catalog."""
+        tail = selector.lower().rsplit("/", 1)[-1].split(":", 1)[0]
+        tail = re.sub(r"[^a-z0-9]+", "-", tail)
+        tail = re.sub(r"(?:^|-)(?:free|flash|mini|nano|preview|latest|pro)(?=-|$)", "-", tail)
+        tail = re.sub(r"(?:^|-)[0-9]+(?:-[0-9]+)*(?=-|$)", "-", tail)
+        return re.sub(r"-+", "-", tail).strip("-") or tail
+
+    @classmethod
+    def _live_model_candidates(cls, primary_model: str, models: list[Any]) -> list[str]:
+        """Rank live selectors so a rejected Harbor/Zen alias can recover without operator input."""
+        primary_low = primary_model.lower()
+        family = cls._model_family_key(primary_model)
+
+        def rank(model: Any) -> tuple[int, int, int, str]:
+            selector = str(getattr(model, "selector", ""))
+            low = selector.lower()
+            same_family = 0 if cls._model_family_key(selector) == family else 1
+            preferred_gateway = 0 if ("/zen/" in low or "/harbor/" in low) else 1
+            same_root = 0 if low.startswith(primary_low.split("/", 1)[0] + "/") else 1
+            # Keep the stable selector order as the final tie breaker.
+            return same_family, preferred_gateway, same_root, low
+
+        ranked: list[str] = []
+        for model in sorted(models, key=rank):
+            selector = str(getattr(model, "selector", "")).strip()
+            if selector and selector.lower() != primary_low and selector not in ranked:
+                ranked.append(selector)
+        # A stale selector should not turn one turn into a sweep of the entire catalog.
+        # Keep enough diversity for recovery while bounding worst-case latency.
+        return ranked[:8]
+
+    def _discover_fallback_models(self, primary_model: str) -> list[str]:
+        """Discover currently enabled selectors after an unsupported-model response."""
+        try:
+            live = discover_omp_models(timeout_sec=20)
+        except (OMPDiscoveryError, OSError):
+            return []
+        return self._live_model_candidates(primary_model, live)
+
+    @staticmethod
+    def _is_model_selection_failure(err_msg: str) -> bool:
+        low = (err_msg or "").lower()
+        return any(
+            phrase in low
+            for phrase in (
+                "model is not enabled",
+                "unsupported model",
+                "model not found",
+                "unknown model",
+                "invalid model",
+                "does not exist",
+                "no such model",
+            )
+        )
+
     def _binary(self) -> str:
         if self._omp_bin is None:
             self._omp_bin = locate_omp_binary()
@@ -394,7 +454,7 @@ class OMPHeadlessBridge:
                 return LLMResponse(
                     call_id=call_id,
                     role=role,
-                    model=model,
+                    model=active_model,
                     gateway=gateway,
                     parsed_json=cached_doc.get("parsed_json"),
                     raw_text=raw_txt,
@@ -423,11 +483,15 @@ class OMPHeadlessBridge:
         model_pool = self._model_candidates(model)
         pool_idx = 0
         gw_failures = 0
+        attempted_models: list[str] = []
+        live_discovered = False
 
         attempt = 0
-        max_total_attempts = self.max_json_retries + 1 + (self.transient_retries * max(1, len(model_pool)))
+        max_total_attempts = self.max_json_retries + 1 + ((self.transient_retries + 1) * max(1, len(model_pool)))
         while attempt < max_total_attempts:
             attempt += 1
+            if active_model not in attempted_models:
+                attempted_models.append(active_model)
             raw_txt, th_txt, _, usage, rc, stderr, _ = self._invoke_omp_popen(
                 model=active_model,
                 system_prompt=system_prompt,
@@ -475,11 +539,23 @@ class OMPHeadlessBridge:
                         + (" (partial output recovered)" if raw_txt.strip() else " (no output)")
                     ),
                     fatal_gateway_error=False,
+                    attempted_models=tuple(attempted_models),
                 )
 
             if raw_txt.startswith("[OMP_ERROR]") or (rc != 0 and not raw_txt.strip()):
                 err_msg = raw_txt if raw_txt.startswith("[OMP_ERROR]") else f"omp rc={rc}: {stderr[:240]}"
                 gw_failures += 1
+                if self._is_model_selection_failure(err_msg) and not live_discovered:
+                    live_discovered = True
+                    for candidate in self._discover_fallback_models(model):
+                        if candidate not in model_pool:
+                            model_pool.append(candidate)
+                    max_total_attempts = max(
+                        max_total_attempts,
+                        self.max_json_retries + 1 + ((self.transient_retries + 1) * max(1, len(model_pool))),
+                    )
+                    # Unsupported selectors should not consume transient retries.
+                    gw_failures = self.transient_retries
                 if gw_failures <= self.transient_retries and self._is_transient_gateway_failure(err_msg, rc):
                     time.sleep(min(6.0, 1.5 * gw_failures))
                     continue
@@ -507,6 +583,7 @@ class OMPHeadlessBridge:
                     error=err_msg,
                     fatal_gateway_error=True,
                     thinking_text=last_thinking,
+                    attempted_models=tuple(attempted_models),
                 )
 
             parsed = extract_first_json_object(raw_txt)
@@ -534,7 +611,7 @@ class OMPHeadlessBridge:
                 return LLMResponse(
                     call_id=call_id,
                     role=role,
-                    model=model,
+                    model=active_model,
                     gateway=gateway,
                     parsed_json=parsed,
                     raw_text=raw_txt,
@@ -545,6 +622,7 @@ class OMPHeadlessBridge:
                     total_tokens=acc_tot,
                     latency_ms=elapsed_ms,
                     thinking_text=last_thinking,
+                    attempted_models=tuple(attempted_models),
                 )
 
             last_err = f"Output model tidak mengandung objek JSON valid (preview={raw_txt[:160]!r})"
@@ -558,7 +636,7 @@ class OMPHeadlessBridge:
         return LLMResponse(
             call_id=call_id,
             role=role,
-            model=model,
+            model=active_model,
             gateway=gateway,
             parsed_json=None,
             raw_text=last_raw,
@@ -570,6 +648,7 @@ class OMPHeadlessBridge:
             latency_ms=elapsed_ms,
             error=last_err,
             thinking_text=last_thinking,
+            attempted_models=tuple(attempted_models),
         )
 
     def ask_agentic(
@@ -612,10 +691,16 @@ class OMPHeadlessBridge:
         model_pool = self._model_candidates(model)
         pool_idx = 0
         gw_failures = 0
+        attempted_models: list[str] = []
+        live_discovered = False
         json_retries_left = self.max_json_retries if require_json else 0
-        max_total_attempts = 1 + json_retries_left + (self.transient_retries * max(1, len(model_pool)))
+        max_total_attempts = 1 + json_retries_left + ((self.transient_retries + 1) * max(1, len(model_pool)))
 
-        for _ in range(max_total_attempts):
+        attempt = 0
+        while attempt < max_total_attempts:
+            attempt += 1
+            if active_model not in attempted_models:
+                attempted_models.append(active_model)
             if active_resume is not None and active_resume.is_file():
                 repair_session_tail(active_resume)
             raw_txt, th_txt, t_calls, usage, rc, stderr, sess_path = self._invoke_omp_popen(
@@ -677,11 +762,22 @@ class OMPHeadlessBridge:
                     thinking_text="\n\n".join(all_thinking),
                     tool_calls=tuple(all_tools),
                     session_path=latest_sess,
+                    attempted_models=tuple(attempted_models),
                 )
 
             if raw_txt.startswith("[OMP_ERROR]") or (rc != 0 and not raw_txt.strip()):
                 err_msg = raw_txt if raw_txt.startswith("[OMP_ERROR]") else f"omp rc={rc}: {stderr[:280]}"
                 gw_failures += 1
+                if self._is_model_selection_failure(err_msg) and not live_discovered:
+                    live_discovered = True
+                    for candidate in self._discover_fallback_models(model):
+                        if candidate not in model_pool:
+                            model_pool.append(candidate)
+                    max_total_attempts = max(
+                        max_total_attempts,
+                        1 + json_retries_left + ((self.transient_retries + 1) * max(1, len(model_pool))),
+                    )
+                    gw_failures = self.transient_retries
                 if gw_failures <= self.transient_retries and self._is_transient_gateway_failure(err_msg, rc):
                     time.sleep(min(8.0, 2.0 * gw_failures))
                     continue
@@ -711,6 +807,7 @@ class OMPHeadlessBridge:
                     thinking_text="\n\n".join(all_thinking),
                     tool_calls=tuple(all_tools),
                     session_path=latest_sess,
+                    attempted_models=tuple(attempted_models),
                 )
 
             parsed = extract_first_json_object(raw_txt) if require_json else None
@@ -732,6 +829,7 @@ class OMPHeadlessBridge:
                     thinking_text="\n\n".join(all_thinking),
                     tool_calls=tuple(all_tools),
                     session_path=latest_sess,
+                    attempted_models=tuple(attempted_models),
                 )
 
             last_err = f"Output agen tidak mengandung JSON valid (preview={raw_txt[:160]!r})"
@@ -747,7 +845,7 @@ class OMPHeadlessBridge:
         return LLMResponse(
             call_id=call_id,
             role=role,
-            model=model,
+            model=active_model,
             gateway=gateway,
             parsed_json=None,
             raw_text=last_raw,
@@ -761,6 +859,7 @@ class OMPHeadlessBridge:
             thinking_text="\n\n".join(all_thinking),
             tool_calls=tuple(all_tools),
             session_path=latest_sess,
+            attempted_models=tuple(attempted_models),
         )
 
     def _invoke_omp_once(self, model: str, system_prompt: str, user_prompt: str) -> tuple[str, dict[str, int], int, str]:

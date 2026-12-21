@@ -157,21 +157,29 @@ _QUANT_PENALTY_TOKENS: dict[str, int] = {
     "int4": -10,
     "q4": -8,
     "gguf": -8,
-    "deprecated": -20,
+    "deprecated": -40,
     "test": -8,
 }
 
 
+def _model_family_key(selector: str) -> str:
+    """Normalize selector suffix to a coarse model family key so @skeptic avoids identical-model clones."""
+    tail = selector.lower().split("/")[-1].split(":")[0]
+    cleaned = re.sub(r"[-._]?(?:free|pro|flash|mini|nano|preview|latest|\d+(?:\.\d+)*)", "", tail)
+    return cleaned.strip("-._ ") or tail
+
+
 def _score_model(model: OMPModel, *, prefer_fast: bool = False) -> float:
-    # Score only the model segment after gateway prefix so provider names like 'opusgate/' do not skew model ranking
+    # Score boost on selector tail after gateway prefix; check deprecation/quantization on both selector & display name
     sel = model.selector.lower().split("/", 1)[-1]
+    meta_text = f"{sel} {model.name.lower()}"
     score = 0.0
     table = _FAST_BOOST_TOKENS if prefer_fast else _REASONING_BOOST_TOKENS
     for tok, bonus in table.items():
         if tok in sel:
             score += bonus
     for tok, pen in _QUANT_PENALTY_TOKENS.items():
-        if tok in sel:
+        if tok in meta_text:
             score += pen
     if model.context_window:
         score += min(10.0, model.context_window / 32_000.0)
@@ -179,7 +187,7 @@ def _score_model(model: OMPModel, *, prefer_fast: bool = False) -> float:
 
 
 def select_default_role_models(models: Iterable[OMPModel]) -> dict[str, str]:
-    """Pick optimal default models for Swamp Fence's 5 roles with cross-model @skeptic independence."""
+    """Pick optimal default models for Swamp Fence's 5 roles with cross-gateway & cross-family @skeptic."""
     catalog_list = list(models)
     if not catalog_list:
         raise OMPDiscoveryError("Tidak dapat memilih default role dari katalog kosong.")
@@ -189,13 +197,24 @@ def select_default_role_models(models: Iterable[OMPModel]) -> dict[str, str]:
 
     analyst_model = by_reasoning[0]
     orchestrator_model = by_reasoning[0]
+    analyst_family = _model_family_key(analyst_model.selector)
 
-    # Pick an independent @skeptic model (prefer different gateway first, then different selector)
+    # Pick an independent @skeptic: prefer different gateway AND different model family first
     skeptic_model = analyst_model
     for cand in by_reasoning:
-        if cand.selector != analyst_model.selector and cand.gateway != analyst_model.gateway:
+        if (
+            cand.selector != analyst_model.selector
+            and cand.gateway != analyst_model.gateway
+            and _model_family_key(cand.selector) != analyst_family
+            and "deprecated" not in cand.name.lower()
+        ):
             skeptic_model = cand
             break
+    if skeptic_model.selector == analyst_model.selector:
+        for cand in by_reasoning:
+            if cand.selector != analyst_model.selector and cand.gateway != analyst_model.gateway:
+                skeptic_model = cand
+                break
     if skeptic_model.selector == analyst_model.selector:
         for cand in by_reasoning:
             if cand.selector != analyst_model.selector:

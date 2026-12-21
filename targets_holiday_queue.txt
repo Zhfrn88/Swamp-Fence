@@ -1,0 +1,12 @@
+# Wordfence Holiday Slow-Down Rotating Queue (#2 -> #5)
+# Policy: Dec 15 - Jan 15 | >=1,000 active installs (all >=10,000 here)
+# Allowed Actors ONLY: unauthenticated (PR:N) or subscriber/customer (PR:L)
+# Allowed Classes ONLY: Arbitrary PHP File Upload/Read, Arbitrary PHP File Deletion,
+#   Arbitrary Options Update, RCE, Auth Bypass to Admin, Privilege Escalation to Admin
+#
+# Plugin #1 (faz-cookie-manager 1.42.0) was already audited clean.
+
+surecontact          # #2 | v1.6.2  | 10,000 installs | adv=0 | 101 first-party PHP (52,782 LOC) | 82 entrypoints (50 REST)
+ayecode-connect      # #3 | v2.0.3  | 10,000 installs | adv=1 | 15 first-party PHP (12,860 LOC)  | 25 entrypoints (83 update_option, 2 auth, 4 file)
+simplybook           # #4 | v3.5.1  | 30,000 installs | adv=0 | 199 first-party PHP (21,622 LOC) | 12 entrypoints | GitHub: https://github.com/Really-Simple-Plugins/simplybook
+sugar-calendar-lite  # #5 | v3.19.0 | 10,000 installs | adv=2 | 825 first-party PHP (210,482 LOC)| 149 entrypoints (9 nopriv, 35 ajax, 9 rest)

@@ -40,6 +40,8 @@
                   "unauthorized_state_mutation",
                   "authentication_bypass",
                   "unauthorized_data_exposure",
+                  "authorization_bypass",
+                  "open_redirect_or_ssrf",
                   "sql_structure_anomaly",
                   "arbitrary_file_operation",
                   "csrf_state_mutation",
@@ -48,7 +50,10 @@
               },
               "vulnerable_file": { "type": "string" },
               "vulnerable_symbol": { "type": "string" },
-              "vulnerable_hook_or_route": { "type": "string" }
+              "vulnerable_hook_or_route": { "type": "string" },
+              "requires_workflow": { "type": "boolean" },
+              "requires_replay_variants": { "type": "integer", "minimum": 0 },
+              "requires_cross_component_localization": { "type": "boolean" }
             }
           }
         }

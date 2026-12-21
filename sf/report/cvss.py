@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from ..scope.wordfence_eligibility import CRITICAL_SITE_TAKEOVER_OPTIONS, extract_mutated_options
+
 _AV_WEIGHTS = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
 _AC_WEIGHTS = {"L": 0.77, "H": 0.44}
 _PR_UNCHANGED = {"N": 0.85, "L": 0.62, "H": 0.27}
@@ -104,19 +106,12 @@ def calculate_cvss31(
     )
 
 
-_CRITICAL_SITE_TAKEOVER_OPTIONS = frozenset(
-    {
-        "users_can_register",
-        "default_role",
-        "admin_email",
-        "siteurl",
-        "home",
-        "active_plugins",
-        "template",
-        "stylesheet",
-        "sf_canary_option",  # Lab proxy proving arbitrary controllable option key mutation
-    }
-)
+def _has_privilege_takeover_signal(signals: list[str]) -> bool:
+    """Detect site-takeover / role escalation using exact option names (never substring matching)."""
+    if any(s.startswith(("user_privilege_mutated:", "rogue_administrator_created")) for s in signals):
+        return True
+    mutated_opts = extract_mutated_options(signals)
+    return any(opt.lower() in CRITICAL_SITE_TAKEOVER_OPTIONS for opt in mutated_opts)
 
 
 def derive_cvss31_for_finding(hypothesis: dict[str, Any]) -> CVSS31Result:
@@ -131,7 +126,7 @@ def derive_cvss31_for_finding(hypothesis: dict[str, Any]) -> CVSS31Result:
     # Map verified WordPress actor to Privileges Required (PR)
     if inv == "csrf_state_mutation" or actor == "unauthenticated":
         pr = "N"
-    elif actor in ("subscriber", "contributor", "author"):
+    elif actor in ("subscriber", "customer", "contributor", "author"):
         pr = "L"
     else:
         pr = "H"
@@ -148,17 +143,23 @@ def derive_cvss31_for_finding(hypothesis: dict[str, Any]) -> CVSS31Result:
         c, i, a = "H", "N", "N"
 
     elif inv == "unauthorized_state_mutation":
-        has_priv_takeover = any(
-            s.startswith(("user_privilege_mutated:", "rogue_administrator_created"))
-            or any(opt in s for opt in _CRITICAL_SITE_TAKEOVER_OPTIONS)
-            for s in signals
-        )
-        if has_priv_takeover:
+        if _has_privilege_takeover_signal(signals):
             c, i, a = "H", "H", "H"
-        elif any("deleted" in s for s in signals):
+        elif any(
+            s.startswith("users_deleted:") or ("posts_mutated:" in s and ",del=0" not in s)
+            for s in signals
+        ):
             c, i, a = "N", "L", "L"
         else:
             c, i, a = "N", "L", "N"
+
+    elif inv == "authorization_bypass":
+        # Missing/ineffective authorization: the attacker performs a privileged read or action at
+        # low privilege. Confidentiality is hit whenever the guarded resource or response is exposed.
+        if any("capability_denied_but_request_proceeded:" in s for s in signals):
+            c, i, a = "H", "L", "N"
+        else:
+            c, i, a = "H", "N", "N"
 
     elif inv == "unauthorized_data_exposure":
         c, i, a = "L", "N", "N"
@@ -178,12 +179,7 @@ def derive_cvss31_for_finding(hypothesis: dict[str, Any]) -> CVSS31Result:
     elif inv == "csrf_state_mutation":
         pr = "N"
         ui = "R"
-        has_takeover = any(
-            s.startswith("user_privilege_mutated:")
-            or any(opt in s for opt in _CRITICAL_SITE_TAKEOVER_OPTIONS)
-            for s in signals
-        )
-        if has_takeover:
+        if _has_privilege_takeover_signal(signals):
             c, i, a = "H", "H", "H"
         else:
             c, i, a = "N", "L", "N"
@@ -197,6 +193,15 @@ def derive_cvss31_for_finding(hypothesis: dict[str, Any]) -> CVSS31Result:
         else:
             pr = "N"
             ui = "R"
+
+    elif inv == "open_redirect_or_ssrf":
+        if any(s.startswith("outbound_ssrf_canary") for s in signals):
+            scope = "C"
+            c, i, a = "L", "N", "N"
+        else:
+            # Open redirect typically requires User Interaction
+            ui = "R"
+            c, i, a = "N", "L", "N"
 
     else:
         c, i, a = "N", "L", "N"

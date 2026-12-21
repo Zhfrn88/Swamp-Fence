@@ -97,6 +97,10 @@ class LabConfig:
 
     @property
     def lab_dir(self) -> Path:
+        """Lab stack directory. `SF_LAB_DIR` (repo-relative) selects an additional stack, e.g. `lab-addons`."""
+        override = os.environ.get("SF_LAB_DIR", "").strip()
+        if override:
+            return (self.repo_root / override).resolve()
         return self.repo_root / "lab"
 
     @property

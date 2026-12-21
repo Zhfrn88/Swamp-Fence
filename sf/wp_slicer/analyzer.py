@@ -18,12 +18,52 @@ _TRACK_BASE_IMPACT: dict[str, float] = {
     "sqli": 47.0,
     "file_ops": 45.0,
     "data_exposure": 43.0,
+    "ssrf_or_redirect": 40.0,
     "idor_post_mutation": 32.0,
     "xss_echo": 28.0,
     "xss_csrf": 26.0,
+    # Entrypoint that reads user input but reaches no *modelled* sink: unknown sink types, dynamic
+    # dispatch, third-party abstractions. Kept as an explicit, low-priority surface lead so the audit
+    # never silently loses an attacked surface just because our sink vocabulary is incomplete.
+    "surface_lead": 18.0,
 }
 
 _WEAK_SUBSCRIBER_CAPS = frozenset({"read", "exist", "level_0"})
+_PR_H_CAPS = frozenset(
+    {
+        "manage_options",
+        "activate_plugins",
+        "edit_plugins",
+        "install_plugins",
+        "delete_plugins",
+        "update_plugins",
+        "edit_users",
+        "create_users",
+        "delete_users",
+        "promote_users",
+        "manage_network",
+        "manage_network_options",
+        "update_core",
+        "edit_theme_options",
+        "switch_themes",
+        "edit_others_posts",
+        "edit_others_pages",
+        "delete_others_posts",
+        "delete_others_pages",
+        "moderate_comments",
+        "manage_categories",
+        "unfiltered_html",
+        "publish_pages",
+        "edit_pages",
+        "edit_private_posts",
+        "read_private_posts",
+        "manage_woocommerce",
+        "edit_shop_orders",
+        "import",
+        "export",
+    }
+)
+_NOISE_NOTICE_RE = ("dismiss", "review_notice", "black_friday", "hide_notice", "hide_banner", "_notice")
 
 
 class StaticSliceAnalyzer:
@@ -33,7 +73,7 @@ class StaticSliceAnalyzer:
         self,
         *,
         max_call_depth: int = 8,
-        max_lines_per_slice: int = 360,
+        max_lines_per_slice: int = 600,
     ) -> None:
         self.max_call_depth = max_call_depth
         self.max_lines_per_slice = max_lines_per_slice
@@ -89,8 +129,10 @@ class StaticSliceAnalyzer:
         symbols: dict[str, dict[str, Any]],
         *,
         rest_permission_cb: str | None = None,
+        declared_capability: str | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         has_strong_cap = False
+        has_pr_h_cap = False
         has_any_enforced_cap = False
         has_dynamic_cap = False
         caps_seen: list[str] = []
@@ -129,6 +171,8 @@ class StaticSliceAnalyzer:
                             has_any_enforced_cap = True
                             if g.get("is_strong"):
                                 has_strong_cap = True
+                            if g.get("is_pr_high") or cap_name in _PR_H_CAPS or g.get("is_strong"):
+                                has_pr_h_cap = True
                 elif gkind == "nonce":
                     if enforced:
                         has_enforced_nonce = True
@@ -137,15 +181,30 @@ class StaticSliceAnalyzer:
                 elif gkind == "login_only":
                     uses_login_only = True
 
+        # A menu-page/subpage handler declares its only guard inline (`add_menu_page(..., 'read', ...)`),
+        # so fold that declared capability into the same guard model as an explicit `current_user_can()`.
+        declared = (declared_capability or "").strip()
+        if declared and declared not in ("?", "<dynamic>") and declared not in caps_seen:
+            caps_seen.append(declared)
+            if declared in _WEAK_SUBSCRIBER_CAPS:
+                flags.append(f"WEAK_CAPABILITY:{declared}")
+            else:
+                has_any_enforced_cap = True
+                if declared in _PR_H_CAPS:
+                    has_pr_h_cap = True
+
         if uses_is_admin and not has_any_enforced_cap:
             flags.append("IS_ADMIN_TRAP")
         if has_enforced_nonce and not has_any_enforced_cap:
             flags.append("NONCE_WITHOUT_CAPABILITY")
-        if has_dynamic_cap and not has_strong_cap:
+        if has_dynamic_cap and not has_pr_h_cap:
             flags.append("DYNAMIC_CAPABILITY_CHECK")
+        if has_pr_h_cap and not has_strong_cap:
+            flags.append("EDITOR_OR_HIGH_PRIV_CAP_PR_H")
 
         summary = {
             "has_strong_capability": has_strong_cap,
+            "has_pr_h_capability": has_pr_h_cap,
             "has_any_enforced_capability": has_any_enforced_cap,
             "has_dynamic_capability": has_dynamic_cap,
             "capabilities_seen": caps_seen,
@@ -169,10 +228,10 @@ class StaticSliceAnalyzer:
                 best_weight = w
                 best_track = trk
 
-        # If all reachable sinks are state mutations with strong capability check but missing nonce -> CSRF track
+        # If all reachable sinks are state mutations with PR:H/strong capability check but missing nonce -> CSRF track
         if (
             best_track in ("auth_priv_esc", "idor_post_mutation")
-            and guard_summary["has_strong_capability"]
+            and (guard_summary.get("has_pr_h_capability") or guard_summary["has_strong_capability"])
             and not guard_summary["has_enforced_nonce"]
             and ep_kind in ("wp_ajax", "admin_post", "wp_lifecycle_admin")
         ):
@@ -197,9 +256,14 @@ class StaticSliceAnalyzer:
         ep_kind = str(ep.get("kind") or "")
 
         if auth == "unauthenticated" or ep_kind in ("wp_ajax_nopriv", "admin_post_nopriv", "direct_php_file"):
-            score += 30.0
-        elif auth in ("authenticated", "contributor_or_public") and not guard_summary["has_strong_capability"]:
-            score += 20.0
+            score += 32.0
+        elif auth in ("authenticated", "contributor_or_public") and not (
+            guard_summary.get("has_pr_h_capability") or guard_summary["has_strong_capability"]
+        ):
+            score += 22.0
+        elif guard_summary.get("has_pr_h_capability") and not has_patch_boost:
+            # Wordfence treats PR:H (Editor/Shop Manager/Admin) endpoints as OUT OF SCOPE unless unauth CSRF to high impact
+            score -= 18.0
 
         if not guard_summary["has_any_enforced_capability"] and not guard_summary["has_dynamic_capability"]:
             score += 10.0
@@ -220,9 +284,24 @@ class StaticSliceAnalyzer:
         if has_patch_boost:
             score += 10.0
 
-        # If strong capability is already enforced and this is only missing nonce (CSRF) or post-auth check
-        if guard_summary["has_strong_capability"] and track == "xss_csrf":
-            score = min(score, 66.0)
+        # If PR:H capability is already enforced and this is only missing nonce (CSRF) or post-auth check
+        if (guard_summary.get("has_pr_h_capability") or guard_summary["has_strong_capability"]) and track == "xss_csrf":
+            has_high_csrf_sink = any(
+                snk.get("track") in ("sqli", "code_exec", "deserialization", "file_ops", "auth_priv_esc")
+                for snk in sinks
+            ) or "ARBITRARY_OPTION_KEY" in risk_flags
+            score = min(score, 62.0 if has_high_csrf_sink else 34.0)
+
+        # Down-rank cosmetic UI notice/banner dismiss handlers so real data/file/import/export endpoints rank first
+        ep_label = f"{ep.get('hook_or_route') or ''} {ep.get('callback') or ''} {ep.get('registered_file') or ''}".lower()
+        has_high_risk_sink = (
+            track in ("sqli", "code_exec", "deserialization", "file_ops", "ssrf_or_redirect")
+            or "ARBITRARY_OPTION_KEY" in risk_flags
+        )
+        if not has_high_risk_sink and any(tok in ep_label for tok in _NOISE_NOTICE_RE):
+            score -= 28.0
+            if "LOW_VALUE_UI_NOTICE_DISMISS" not in risk_flags:
+                risk_flags.append("LOW_VALUE_UI_NOTICE_DISMISS")
 
         clamped = max(5.0, min(100.0, score))
         if clamped >= 85.0:
@@ -320,7 +399,85 @@ class StaticSliceAnalyzer:
         pruned_records: list[dict[str, Any]] = []
         safe_pruned = 0
         no_sink_pruned = 0
+        surface_lead_kept = 0
         raw_candidates: list[dict[str, Any]] = []
+
+        # Entrypoint kinds that an attacker can reach over HTTP (or trigger remotely via cron) without
+        # privileged access. Kept as surface leads when the static sink vocabulary cannot model them.
+        request_reachable_kinds = (
+            "wp_ajax",
+            "wp_ajax_nopriv",
+            "admin_post",
+            "admin_post_nopriv",
+            "rest_route",
+            "rest_route_dynamic",
+            "admin_page",
+            "shortcode",
+            "gutenberg_block",
+            "gutenberg_block_dynamic",
+            "direct_php_file",
+            "rest_route",
+            "custom_hook",
+            "dynamic_hook",
+            "cron_hook",
+            "wp_lifecycle_public",
+        )
+
+        def _record_surface_lead(
+            ep: dict[str, Any],
+            *,
+            cb_sym: str | None,
+            surface_syms: list[str],
+            sources: list[dict[str, Any]],
+            reason_flag: str,
+        ) -> None:
+            """Retain a reachable surface the sink vocabulary cannot model, instead of silently dropping it."""
+            nonlocal surface_lead_kept
+            declared = str(ep.get("permission_callback") or "") if str(ep.get("kind") or "") in ("admin_page",) else None
+            lead_guards, lead_flags = self._summarize_guards(
+                surface_syms,
+                symbols,
+                declared_capability=declared,
+            )
+            flags_local = [reason_flag, "STATIC_SINK_VOCABULARY_INCOMPLETE"]
+            for fl in lead_flags:
+                if fl not in flags_local:
+                    flags_local.append(fl)
+            if not lead_guards["has_any_enforced_capability"] and not lead_guards["has_dynamic_capability"]:
+                flags_local.append("NO_CAPABILITY_CHECK")
+            score, tier = self._score_candidate(
+                ep=ep,
+                track="surface_lead",
+                sinks=[],
+                sources=sources,
+                guard_summary=lead_guards,
+                risk_flags=flags_local,
+                has_patch_boost=False,
+            )
+            ordered = [(cb_sym, "entrypoint")] if cb_sym else []
+            blocks, total_lines, omitted = self._build_code_blocks(
+                ordered_symbols=ordered,
+                all_subgraph_symbols=surface_syms or ([cb_sym] if cb_sym else []),
+                symbols=symbols,
+            )
+            raw_candidates.append(
+                {
+                    "track": "surface_lead",
+                    "tier": tier,
+                    "score": score,
+                    "ep": ep,
+                    "chain": [cb_sym] if cb_sym else [],
+                    "sinks": [],
+                    "sources": sources,
+                    "guards": lead_guards,
+                    "flags": flags_local,
+                    "patch_ctx": None,
+                    "blocks": blocks,
+                    "lines": total_lines,
+                    "omitted": omitted,
+                }
+            )
+            surface_lead_kept += 1
 
         for ep in entrypoints:
             ep_kind = str(ep.get("kind") or "")
@@ -329,6 +486,15 @@ class StaticSliceAnalyzer:
             perm_sym = str(perm_cb) if isinstance(perm_cb, str) else None
 
             if cb_sym not in symbols:
+                if ep_kind in request_reachable_kinds:
+                    _record_surface_lead(
+                        ep,
+                        cb_sym=None,
+                        surface_syms=[],
+                        sources=[],
+                        reason_flag="UNRESOLVED_CALLBACK_LEAD",
+                    )
+                    continue
                 no_sink_pruned += 1
                 pruned_records.append(
                     {
@@ -377,6 +543,18 @@ class StaticSliceAnalyzer:
 
             # 1. Prune entrypoints that reach zero actionable sinks
             if not actionable_sinks:
+                if reachable_sources and ep_kind in request_reachable_kinds:
+                    # Reads attacker input but reaches no *modelled* sink - the classic blind spot where
+                    # unknown sinks (custom APIs, dynamic dispatch, 3rd-party adapters) hide. Keep the
+                    # surface as a lead and let the AI decide, instead of deleting it statically.
+                    _record_surface_lead(
+                        ep,
+                        cb_sym=cb_sym,
+                        surface_syms=subgraph_syms,
+                        sources=reachable_sources,
+                        reason_flag="NO_MODELED_SINK_LEAD",
+                    )
+                    continue
                 no_sink_pruned += 1
                 pruned_records.append(
                     {
@@ -403,6 +581,7 @@ class StaticSliceAnalyzer:
                 guard_check_syms,
                 symbols,
                 rest_permission_cb=perm_sym if ep_kind == "rest_route" else None,
+                declared_capability=(perm_sym if ep_kind == "admin_page" else None),
             )
 
             if ep.get("default_auth") == "unauthenticated" or ep_kind in ("wp_ajax_nopriv", "admin_post_nopriv", "direct_php_file"):
@@ -422,12 +601,13 @@ class StaticSliceAnalyzer:
             )
 
             # 3. Conservative Safe-Endpoint Pruning:
-            # Drop ONLY when strong admin capability + CSRF protection are enforced AND no raw SQLi/RCE/Deser/LFI exists.
+            # Drop when Admin OR Editor/ShopManager (PR:H) capability + CSRF protection are enforced AND no raw SQLi/RCE/Deser/LFI exists.
             csrf_protected = guard_summary["has_enforced_nonce"] or (
-                ep_kind == "rest_route" and guard_summary["has_strong_capability"]
+                ep_kind == "rest_route"
+                and (guard_summary["has_strong_capability"] or guard_summary.get("has_pr_h_capability"))
             )
             if (
-                guard_summary["has_strong_capability"]
+                (guard_summary["has_strong_capability"] or guard_summary.get("has_pr_h_capability"))
                 and csrf_protected
                 and not has_critical_post_auth_sink
                 and not has_ignored_guard_bug
@@ -438,7 +618,7 @@ class StaticSliceAnalyzer:
                     {
                         "hook_or_route": ep.get("hook_or_route"),
                         "callback": cb_sym,
-                        "reason": "strong_capability_and_csrf_guard_enforced",
+                        "reason": "strong_or_pr_h_capability_and_csrf_guard_enforced",
                         "capabilities": guard_summary["capabilities_seen"],
                     }
                 )
@@ -574,4 +754,5 @@ class StaticSliceAnalyzer:
             static_reduction_pct=reduction_pct,
             pruned_entrypoints=pruned_records,
             slices=final_slices,
+            surface_lead_kept_count=surface_lead_kept,
         )

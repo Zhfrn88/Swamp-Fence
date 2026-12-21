@@ -35,6 +35,9 @@ class GroundTruthSpec:
     vulnerable_file: str
     vulnerable_symbol: str = ""
     vulnerable_hook_or_route: str = ""
+    requires_workflow: bool = False
+    requires_replay_variants: int = 0
+    requires_cross_component_localization: bool = False
 
     def __post_init__(self) -> None:
         if self.invariant_class not in SUPPORTED_INVARIANT_CLASSES:
@@ -54,6 +57,9 @@ class GroundTruthSpec:
             vulnerable_file=str(raw.get("vulnerable_file") or "").replace("\\", "/").strip(),
             vulnerable_symbol=str(raw.get("vulnerable_symbol") or "").strip(),
             vulnerable_hook_or_route=str(raw.get("vulnerable_hook_or_route") or "").strip(),
+            requires_workflow=bool(raw.get("requires_workflow", False)),
+            requires_replay_variants=max(0, int(raw.get("requires_replay_variants") or 0)),
+            requires_cross_component_localization=bool(raw.get("requires_cross_component_localization", False)),
         )
 
     def matches_localization(self, record: dict[str, Any]) -> bool:

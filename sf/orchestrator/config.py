@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..errors import SwampFenceError
+from ..scope.wordfence_eligibility import is_holiday_slowdown_window
 from .discovery import OMPModel, discover_omp_models, match_model_query, select_default_role_models
 
 ROLES: tuple[str, ...] = (
@@ -50,13 +51,18 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 @dataclass
 class TokenBudgetPolicy:
-    """Hard token, call, and slice caps preventing runaway costs during Wordfence bounty runs."""
+    """Research budget & depth policy supporting quick slice triage, deep audits, and 2-hour zero-day marathons."""
 
-    max_tokens_per_run: int = 400_000
-    max_llm_calls_per_run: int = 60
-    max_slices_per_plugin: int = 25
-    min_slice_priority_score: float = 25.0
+    max_tokens_per_run: int = 2_500_000
+    max_llm_calls_per_run: int = 200
+    max_slices_per_plugin: int = 80
+    min_slice_priority_score: float = 20.0
     allow_one_hop_symbol_expansion: bool = True
+    research_depth: str = "deep"  # quick | deep | deep_2h
+    min_duration_minutes: int = 0
+    max_duration_minutes: int = 180
+    max_investigation_rounds: int = 50
+    min_code_coverage_ratio: float = 0.85
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,12 +71,49 @@ class TokenBudgetPolicy:
             "max_slices_per_plugin": self.max_slices_per_plugin,
             "min_slice_priority_score": self.min_slice_priority_score,
             "allow_one_hop_symbol_expansion": self.allow_one_hop_symbol_expansion,
+            "research_depth": self.research_depth,
+            "min_duration_minutes": self.min_duration_minutes,
+            "max_duration_minutes": self.max_duration_minutes,
+            "max_investigation_rounds": self.max_investigation_rounds,
+            "min_code_coverage_ratio": self.min_code_coverage_ratio,
         }
+
+    @classmethod
+    def for_depth(cls, depth: str) -> TokenBudgetPolicy:
+        d = (depth or "deep").strip().lower()
+        if d in ("deep_2h", "2h", "marathon"):
+            return cls(
+                max_tokens_per_run=6_000_000,
+                max_llm_calls_per_run=360,
+                max_slices_per_plugin=150,
+                min_slice_priority_score=10.0,
+                research_depth="deep_2h",
+                min_duration_minutes=120,
+                max_duration_minutes=180,
+                max_investigation_rounds=80,
+                min_code_coverage_ratio=0.95,
+            )
+        if d in ("quick", "slicer", "fast"):
+            return cls(
+                max_tokens_per_run=800_000,
+                max_llm_calls_per_run=80,
+                max_slices_per_plugin=45,
+                min_slice_priority_score=25.0,
+                research_depth="quick",
+                min_duration_minutes=0,
+                max_duration_minutes=30,
+                max_investigation_rounds=12,
+                min_code_coverage_ratio=0.0,
+            )
+        return cls()
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> TokenBudgetPolicy:
         d = raw or {}
         base = cls()
+        depth_val = str(d.get("research_depth", base.research_depth) or "deep").strip().lower()
+        if depth_val not in ("quick", "deep", "deep_2h"):
+            depth_val = "deep"
         return cls(
             max_tokens_per_run=max(5_000, int(d.get("max_tokens_per_run", base.max_tokens_per_run))),
             max_llm_calls_per_run=max(2, int(d.get("max_llm_calls_per_run", base.max_llm_calls_per_run))),
@@ -79,6 +122,11 @@ class TokenBudgetPolicy:
             allow_one_hop_symbol_expansion=bool(
                 d.get("allow_one_hop_symbol_expansion", base.allow_one_hop_symbol_expansion)
             ),
+            research_depth=depth_val,
+            min_duration_minutes=max(0, int(d.get("min_duration_minutes", base.min_duration_minutes))),
+            max_duration_minutes=max(1, int(d.get("max_duration_minutes", base.max_duration_minutes))),
+            max_investigation_rounds=max(1, int(d.get("max_investigation_rounds", base.max_investigation_rounds))),
+            min_code_coverage_ratio=max(0.0, min(1.0, float(d.get("min_code_coverage_ratio", base.min_code_coverage_ratio)))),
         )
 
 
@@ -91,7 +139,16 @@ class SwampFenceConfig:
     active_target_source: str = ""
     roles: dict[str, str] = field(default_factory=dict)
     require_independent_skeptic: bool = True
+    wordfence_scope_mode: str = "standard"  # standard | holiday_slowdown | auto
     budget: TokenBudgetPolicy = field(default_factory=TokenBudgetPolicy)
+
+    def is_holiday_slowdown(self) -> bool:
+        mode = (self.wordfence_scope_mode or "standard").strip().lower()
+        if mode == "holiday_slowdown":
+            return True
+        if mode == "auto":
+            return is_holiday_slowdown_window()
+        return False
 
     def distinct_models_count(self) -> int:
         return len({s for s in self.roles.values() if s})
@@ -179,6 +236,7 @@ class SwampFenceConfig:
             "active_target_source": self.active_target_source,
             "roles": {r: self.roles.get(r, "") for r in ROLES},
             "require_independent_skeptic": self.require_independent_skeptic,
+            "wordfence_scope_mode": self.wordfence_scope_mode,
             "budget": self.budget.to_dict(),
         }
 
@@ -191,6 +249,7 @@ class SwampFenceConfig:
             active_target_source=str(data.get("active_target_source") or ""),
             roles={r: str(raw_roles.get(r) or "") for r in ROLES},
             require_independent_skeptic=bool(data.get("require_independent_skeptic", True)),
+            wordfence_scope_mode=str(data.get("wordfence_scope_mode") or "standard"),
             budget=TokenBudgetPolicy.from_dict(data.get("budget")),
         )
 
