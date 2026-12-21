@@ -141,10 +141,15 @@ def _detect_sinks(code: str, ast_sinks: Iterable[dict[str, Any]] = ()) -> list[t
     for sink_class, pat in _SINK_PATTERNS:
         for m in pat.finditer(body):
             call = m.group(0).rstrip("(").strip()
-            # Filter noisy constant-only `require_once plugin_dir_path(...)` bootstrap includes.
+            # Filter noisy constant-only `require_once plugin_dir_path(...)` / ABSPATH bootstrap includes.
             if call.lower() in ("require", "require_once", "include", "include_once"):
-                tail = body[m.end() : m.end() + 90]
-                if "$" not in tail or ("__dir__" in tail.lower() and not re.search(r"\$_(?:get|post|request|cookie)", tail, re.IGNORECASE)):
+                tail = body[m.end() : m.end() + 140]
+                tail_low = tail.lower()
+                if "$" not in tail:
+                    continue
+                if any(c in tail_low for c in ("__dir__", "abspath", "plugin_dir_path", "dirname(")) and not re.search(
+                    r"\$_(?:get|post|request|cookie)|\bjson_decode\b", tail_low
+                ):
                     continue
             if call.lower() == "update_user_meta":
                 tail = body[m.end() : m.end() + 120].lower()
@@ -255,6 +260,27 @@ def synthesize_multi_hop_chains(
     ast_syms: dict[str, dict[str, Any]] = dict((ast_inventory or {}).get("symbols") or {})
     ast_eps: list[dict[str, Any]] = list((ast_inventory or {}).get("entrypoints") or [])
 
+    # 0. Merge any AST symbols not present in pkg_doc.symbols so 100% of parsed PHP functions are reachable.
+    for sid, ast_s in ast_syms.items():
+        if sid in symbols or not isinstance(ast_s, dict):
+            continue
+        symbols[sid] = type(
+            "_AstSym",
+            (),
+            {
+                "symbol_id": sid,
+                "file": str(ast_s.get("file") or ""),
+                "line_start": int(ast_s.get("start_line") or 0),
+                "is_entrypoint": False,
+                "entrypoint_route": "",
+                "default_auth": "unknown",
+                "guards": (),
+                "calls": tuple(str(c) for c in (ast_s.get("calls") or ()) if isinstance(c, str)),
+                "state_accesses": (),
+                "code": str(ast_s.get("code") or ""),
+            },
+        )()
+
     # 1. Build unified multi-edge adjacency graph: CALLS + HOOK_DISPATCH + STATE_RELAY
     adj: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # src -> [(dst, edge_kind, label)]
     seen_edge: set[tuple[str, str, str, str]] = set()
@@ -270,9 +296,16 @@ def synthesize_multi_hop_chains(
     for sid, sym in symbols.items():
         for callee in getattr(sym, "calls", ()) or ():
             _add_edge(sid, str(callee), "CALLS")
-        ast_s = ast_syms.get(sid) or {}
-        for callee in ast_s.get("callees") or ():
-            _add_edge(sid, str(callee), "CALLS")
+    for sid, ast_s in ast_syms.items():
+        if not isinstance(ast_s, dict):
+            continue
+        for callee in (ast_s.get("calls") or ast_s.get("callees") or ()):
+            if isinstance(callee, dict):
+                callee_name = str(callee.get("target") or callee.get("symbol") or callee.get("name") or "")
+            else:
+                callee_name = str(callee)
+            if callee_name:
+                _add_edge(sid, callee_name, "CALLS")
 
     # Cross-request STATE_RELAY: writer -> shared entity -> reader (skips housekeeping noise keys)
     writers_by_ent: dict[str, list[str]] = defaultdict(list)
@@ -325,16 +358,36 @@ def synthesize_multi_hop_chains(
             sym_sinks[sid] = sinks
         sym_guard[sid] = _has_real_strong_guard(sym, ast_s)
 
-    # 3. Identify unprivileged entrypoints (`PR:N` / `PR:L` / weak/unknown)
+    # 3. Identify ALL unprivileged entrypoints from BOTH PKG (17) AND AST inventory (100%!)
+    # This ensures wp_ajax_nopriv, wp_lifecycle_public (init/setup_theme/template_redirect), REST,
+    # wc_ajax, cron_hook, and weak admin_page handlers are ALL seeded as chain roots!
     entries: list[tuple[int, str, str, str]] = []
+    seen_entries: set[tuple[str, str]] = set()
+    for ep in ast_eps:
+        if not isinstance(ep, dict):
+            continue
+        cb = str(ep.get("callback") or "").strip()
+        if not cb or cb not in symbols:
+            continue
+        route = str(ep.get("hook_or_route") or ep.get("action_name") or "")
+        ep_auth = str(ep.get("default_auth") or "unknown")
+        perm_cb = str(ep.get("permission_callback") or "").strip().lower()
+        if perm_cb in ("__return_true", ""):
+            if str(ep.get("kind") or "") == "rest_route":
+                ep_auth = "unauthenticated"
+        auth_label, rank = _auth_tier(ep_auth, route)
+        if rank <= 2 and not _is_housekeeping(f"{cb} {route}") and (cb, route) not in seen_entries:
+            seen_entries.add((cb, route))
+            entries.append((rank, cb, route, auth_label))
     for sid, sym in symbols.items():
         if not getattr(sym, "is_entrypoint", False):
             continue
         route = str(getattr(sym, "entrypoint_route", "") or "")
         auth_label, rank = _auth_tier(str(getattr(sym, "default_auth", "unknown")), route)
-        if rank <= 2 and not _is_housekeeping(f"{sid} {route}"):
+        if rank <= 2 and not _is_housekeeping(f"{sid} {route}") and (sid, route) not in seen_entries:
+            seen_entries.add((sid, route))
             entries.append((rank, sid, route, auth_label))
-    entries.sort(key=lambda t: (t[0], t[1]))
+    entries.sort(key=lambda t: (t[0], t[1], t[2]))
 
     # 4. Bounded multi-path BFS (enumerates MULTIPLE unguarded routes per entry, not just shortest_call_chain!)
     chains: list[MultiHopChain] = []
