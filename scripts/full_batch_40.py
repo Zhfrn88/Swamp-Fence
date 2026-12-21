@@ -28,18 +28,18 @@ SCORE_JSON = BATCH_DIR / "scoreboard.json"
 SCORE_MD = BATCH_DIR / "scoreboard.md"
 
 
-def load_scoreboard() -> dict[str, Any]:
-    if SCORE_JSON.is_file():
-        return json.loads(SCORE_JSON.read_text(encoding="utf-8"))
+def load_scoreboard(score_json: Path) -> dict[str, Any]:
+    if score_json.is_file():
+        return json.loads(score_json.read_text(encoding="utf-8"))
     return {"started_at": datetime.now(timezone.utc).isoformat(), "results": {}}
 
 
-def save_scoreboard(sb: dict[str, Any]) -> None:
-    BATCH_DIR.mkdir(parents=True, exist_ok=True)
-    SCORE_JSON.write_text(json.dumps(sb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+def save_scoreboard(sb: dict[str, Any], batch_dir: Path, score_json: Path, score_md: Path) -> None:
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    score_json.write_text(json.dumps(sb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     confirmed_total = sum(len(r.get("confirmed") or []) for r in sb.get("results", {}).values())
     rows = [
-        f"# Full-Scope Batch 40 Scoreboard (Confirmed Findings: {confirmed_total})",
+        f"# Batch Scoreboard: {batch_dir.name} (Confirmed Findings: {confirmed_total})",
         "",
         "Scope: ALL Wordfence classes (`standard` mode — hold non-Holiday bugs for Jan 15 submission).",
         "",
@@ -52,7 +52,7 @@ def save_scoreboard(sb: dict[str, Any]) -> None:
             f"**{r.get('status', '?')}** | {r.get('rounds', 0)} | {r.get('focus_cov', '-')}/{r.get('raw_cov', '-')} | "
             f"{r.get('lab_probes', 0)} | {r.get('hypotheses', 0)} | {r.get('elapsed_min', 0):.1f}m | {str(r.get('note', ''))[:95]} |"
         )
-    SCORE_MD.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    score_md.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def summarize_project(slug: str, proj: str, rc: int, wall_min: float) -> dict[str, Any]:
@@ -130,13 +130,21 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--start-at", type=int, default=1)
     ap.add_argument("--continue-on-finding", action="store_true")
+    ap.add_argument("--queue", type=str, default=str(QUEUE_JSON))
+    ap.add_argument("--out-dir", type=str, default=str(BATCH_DIR))
+    ap.add_argument("--prefix", type=str, default="fb40")
     args = ap.parse_args()
 
-    queue = json.loads(QUEUE_JSON.read_text(encoding="utf-8"))[: args.limit]
-    sb = load_scoreboard()
+    queue_path = Path(args.queue)
+    batch_dir = Path(args.out_dir)
+    score_json = batch_dir / "scoreboard.json"
+    score_md = batch_dir / "scoreboard.md"
+
+    queue = json.loads(queue_path.read_text(encoding="utf-8"))[: args.limit]
+    sb = load_scoreboard(score_json)
     done_results = sb.setdefault("results", {})
 
-    print(f"=== FULL-SCOPE BATCH START: {len(queue)} plugins (max {args.max_minutes}m each, standard scope) ===", flush=True)
+    print(f"=== FULL-SCOPE BATCH START ({batch_dir.name}): {len(queue)} plugins (max {args.max_minutes}m each, standard scope) ===", flush=True)
     for idx, item in enumerate(queue, 1):
         if idx < args.start_at:
             continue
@@ -144,7 +152,7 @@ def main() -> int:
         if slug in done_results and done_results[slug].get("status") not in (None, "RUNNING"):
             print(f"[{idx:2d}/{len(queue)}] SKIP {slug} (already {done_results[slug]['status']})", flush=True)
             continue
-        proj = f"fb40-{slug}"
+        proj = f"{args.prefix}-{slug}"
         print(
             f"\n[{idx:2d}/{len(queue)}] >>> START {slug} (v{item.get('version')}, {item.get('active_installs')} inst, "
             f"adv={item.get('adv_count')}, php={item.get('php_files')}, def={item.get('def_ratio')}, score={item.get('score')})",
@@ -154,15 +162,15 @@ def main() -> int:
         cmd = [sys.executable, "-m", "sf.cli", "deep", slug, "--project", proj, "--max-minutes", str(args.max_minutes)]
         proc = subprocess.run(cmd, cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         wall_min = (time.monotonic() - t0) / 60.0
-        BATCH_DIR.mkdir(parents=True, exist_ok=True)
-        (BATCH_DIR / f"{idx:02d}_{slug}.log").write_text(proc.stdout or "", encoding="utf-8")
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        (batch_dir / f"{idx:02d}_{slug}.log").write_text(proc.stdout or "", encoding="utf-8")
 
         summary = summarize_project(slug, proj, proc.returncode, wall_min)
         summary["active_installs"] = item.get("active_installs")
         summary["adv_count"] = item.get("adv_count")
         summary["score"] = item.get("score")
         done_results[slug] = summary
-        save_scoreboard(sb)
+        save_scoreboard(sb, batch_dir, score_json, score_md)
 
         print(
             f"[{idx:2d}/{len(queue)}] <<< DONE {slug} | {summary['status']} | rounds={summary['rounds']} "
