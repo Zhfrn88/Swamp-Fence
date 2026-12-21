@@ -290,9 +290,12 @@ def _normalize_nonce_harvest(raw: Any) -> dict[str, Any] | None:
     normalized = dict(raw)
     normalized["page_path"] = str(path_val)
     normalized["extract_regex"] = str(regex_val)
-    if isinstance(normalized.get("inject_into"), str) and not normalized.get("param_name"):
-        # Harvested nonce needs a destination parameter name for form/header injection.
-        if str(normalized["inject_into"]).lower() in ("form", "json_body", "header"):
+    if isinstance(normalized.get("inject_into"), str):
+        inj = str(normalized["inject_into"]).strip().lower()
+        if inj == "json_body":
+            normalized["inject_into"] = "json"
+            inj = "json"
+        if not normalized.get("param_name") and inj in ("form", "json", "header"):
             raise SpecValidationError(
                 "nonce_harvest.param_name wajib diisi ketika 'inject_into' ditentukan "
                 f"(inject_into={normalized['inject_into']!r})."

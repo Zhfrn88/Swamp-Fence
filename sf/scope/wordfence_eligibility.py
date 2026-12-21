@@ -36,8 +36,8 @@ ADMIN_EQUIVALENT_CAPS = frozenset(
         "manage_options", "manage_network", "manage_network_options",
         "install_plugins", "activate_plugins", "edit_plugins", "delete_plugins", "update_plugins",
         "update_core", "edit_themes", "switch_themes", "edit_theme_options",
-        "create_users", "edit_users", "delete_users", "promote_users", "list_users",
-        "unfiltered_html", "edit_others_posts", "moderate_comments", "import", "export",
+        "create_users", "edit_users", "delete_users", "promote_users",
+        "unfiltered_html",
     }
 )
 
@@ -393,10 +393,6 @@ class WordfenceEligibilityGate:
                     actor_tier=actor_tier,
                     reasons=reasons,
                 )
-
-        # Decisive high-impact outcome (takeover / file op / user write): also what makes an
-        # unauthenticated CSRF submittable during the Holiday Slow-Down window.
-        holiday_high_impact_csrf = bool(has_priv_takeover or has_file_impact or has_user_or_post)
 
         if inv == "csrf_state_mutation":
             if holiday_slowdown:

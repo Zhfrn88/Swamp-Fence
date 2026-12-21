@@ -10,17 +10,18 @@ NON-NEGOTIABLE INVARIANTS:
 1. **Interactive OMP or Controlled Pipeline:** Follow `skill://swamp-fence` in interactive OMP sessions, or `python -m sf.cli run/hunt/deep` for autonomous execution — never dump raw repositories blindly into chat.
 2. **100% Local Lab Confinement & Unmodified Vanilla Code:** Never probe live external websites, and NEVER modify a single byte of target WordPress plugin/theme source files (`DockerLabManager.assert_plugin_unmodified` verifies SHA-256 integrity before & after every run).
 3. **Zero-Bypass Proof & Eligibility Gate:** Never manually edit `ledger.sqlite3` or claim `CONFIRMED_FINDING` for `PR:H` (`editor`, `shop_manager`, `administrator`, custom `create_users`), vacuous `{}` assertions, or bookkeeping/cosmetic option toggles. Every finding must clear `WordfenceEligibilityGate`, `>=2x` consistent Docker replays, `@wp-skeptic` falsification, and post-freeze Wordfence dedup.
-4. **Wordfence Scope (Dec 15 – Jan 15 window):**
-   - Minimum active installs: `>= 1,000` (prefer rich `>= 2,000`+ plugins).
-   - **Discovery is open-ended; only submission is filtered.** Hunt every trust asymmetry you can derive
-     (see `derived_attack_leads`), including `authorization_bypass` (missing capability check) and SQLi, and
-     including the async/dynamic surfaces (`cron_hook`, `custom_hook`, `admin_page` with weak capability,
-     `rest_route_dynamic`, `$obj->$method()`).
-   - Attackers submitted: **`unauthenticated` (`PR:N`)** and **`subscriber`/`customer` (`PR:L`)**, plus decisive
-     high-impact unauth CSRF. Deferred (recorded, not submitted): `contributor`, `author`, `editor`, `admin`,
-     XSS, SSRF, open redirect, plain IDOR.
-   - Impact submitted in-window: Arbitrary PHP File Upload/Read/Deletion, Arbitrary Options Update, RCE,
-     Auth Bypass, PrivEsc, `authorization_bypass`, SQLi, decisive ATO CSRF.
+4. **Wordfence Scope (Dec 15 – Jan 15 Holiday Slow-Down window, enforced by `WordfenceEligibilityGate`):**
+   - Minimum active installs: `>= 1,000` (sweet spot `2,000 – 45,000` installs, active, not closed).
+   - **Discovery is open-ended; only submission is filtered.** Hunt every concrete trust asymmetry you can derive
+     (`derived_attack_leads`, `novelty_missions`, `workflow_plans`), including async/dynamic surfaces
+     (`cron_hook`, `custom_hook`, `admin_page` with weak capability, `rest_route_dynamic`, `$obj->$method()`,
+     cross-component writer→state→reader relays, and state-machine desyncs).
+   - Attackers submitted in-window: **`unauthenticated` (`PR:N`)** and **`subscriber`/`customer` (`PR:L`)**.
+     Deferred (record as `DEFERRED_TO_EXPANDED_SCOPE`, do not polish/submit before Jan 15): `contributor`, `author`,
+     `editor`, `admin`, SQLi, SSRF, open redirect, XSS, plain IDOR, and **CSRF**.
+   - Impact submitted in-window (6 High-Threat classes): Arbitrary PHP File Upload/Read, Arbitrary PHP File Deletion,
+     Arbitrary Options Update, Remote Code Execution (RCE), Authentication Bypass to Admin, and Privilege Escalation
+     to Admin (admin-equivalent capability bypass only).
 5. **Run the audit - staging alone finds nothing.** `python -m sf.cli stage <slug>` only prepares artifacts;
    the research happens via `python -m sf.cli deep|audit <slug>` (or `stage <slug> --hunt`), or interactively
    from `sf leads <slug>` + specialist fan-out. Always verify a run actually executed

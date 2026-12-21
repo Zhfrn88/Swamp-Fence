@@ -513,6 +513,18 @@ class AblationEvaluator:
             for record in (res.post_freeze_novelty or [])
             if isinstance(record, dict)
         ))
+        llm_calls = store.list_llm_calls(run_id=res.run_id)
+        if diagnostics:
+            agent_json_rounds = int(diagnostics.get("agent_json_rounds") or 0)
+            agent_valid_json_rounds = int(diagnostics.get("agent_valid_json_rounds") or 0)
+            agent_schema_rejections = int(diagnostics.get("agent_schema_rejections") or 0)
+            valid_json_flag = int(agent_valid_json_rounds > 0)
+            schema_valid_flag = int(agent_valid_json_rounds > 0 and agent_schema_rejections < max(1, agent_json_rounds))
+            lab_probes_count = int(diagnostics.get("lab_probes") or 0)
+        else:
+            valid_json_flag = int(any(str(c.get("decision") or "") not in ("", "ERROR", "JSON_ERROR", "DEEP_ERROR") for c in llm_calls))
+            schema_valid_flag = int(any(str(c.get("decision") or "") in ("PROPOSE_HYPOTHESIS", "DISMISS_SAFE", "APPROVE_FOR_ORACLE", "REJECT_FALSE_POSITIVE", "COMPLETE", "IN_PROGRESS") for c in llm_calls))
+            lab_probes_count = int(len(confirmed) + len(skeptic_rejected))
         return {
             "variant": variant,
             "repeat_index": repeat_index,
@@ -531,9 +543,9 @@ class AblationEvaluator:
             "llm_calls_made": int(b_usage.get("llm_calls_made") or 0),
             "skeptic_true_rejections": sk_true_rej,
             "skeptic_false_rejections": sk_false_rej,
-            "valid_json": int(bool(store.list_llm_calls(run_id=res.run_id))),
-            "schema_valid": int(bool(store.list_llm_calls(run_id=res.run_id))),
-            "lab_probes": len(confirmed),
+            "valid_json": valid_json_flag,
+            "schema_valid": schema_valid_flag,
+            "lab_probes": lab_probes_count,
             "incomplete": res.run_status not in ("COMPLETED", "BUDGET_EXHAUSTED"),
             "dossier_ready_count": sum(
                 1 for dossier in res.dossiers if dossier.get("report_status") == "READY_FOR_HUMAN_REVIEW"

@@ -68,6 +68,23 @@ PROBE_ACTORS = UNPRIVILEGED_ACTORS
 _AJAX_DIE_BODIES = frozenset({"", "0", "-1", "null", "false"})
 
 
+_AUTH_DENIAL_PHRASES = (
+    "you do not have sufficient permissions",
+    "sorry, you are not allowed",
+    "rest_forbidden",
+    "not authorized",
+    "unauthorized",
+    "access denied",
+    "permission denied",
+    "forbidden",
+    "invalid nonce",
+    "nonce verification failed",
+    "security check failed",
+    "please log in",
+    "must be logged in",
+)
+
+
 def _wp_response_is_success(resp: Any) -> bool:
     """Return True only when a WordPress response is a genuine success.
 
@@ -82,6 +99,9 @@ def _wp_response_is_success(resp: Any) -> bool:
         return False
     compact = re.sub(r"\s+", "", body[:4000]).lower()
     if '"success":false' in compact or "'success':false" in compact:
+        return False
+    low = body[:2000].lower()
+    if any(phrase in low for phrase in _AUTH_DENIAL_PHRASES):
         return False
     return True
 
@@ -231,7 +251,7 @@ class VerificationSpec:
             variant_headers = {
                 str(name).strip().lower()
                 for name in (variant["probe_request"].get("headers") or {})
-                if str(name).strip().lower() in {"authorization", "proxy-authorization", "cookie", "x-wp-nonce"}
+                if str(name).strip().lower() in _MANUAL_CREDENTIAL_HEADERS
             }
             if variant_headers:
                 raise ValueError(
@@ -359,7 +379,7 @@ class DeterministicOracle:
                 query[param] = harvested_nonce
             elif target == "header":
                 headers[param] = harvested_nonce
-            elif target == "json" and isinstance(json_body, dict):
+            elif target in ("json", "json_body") and isinstance(json_body, dict):
                 json_body[param] = harvested_nonce
             else:
                 form = form or {}
@@ -559,9 +579,12 @@ class DeterministicOracle:
                     signals.append(f"target_file_written:{ef}")
 
             read_markers = [str(m) for m in (assertions.get("file_read_markers") or []) if m]
-            for rm in read_markers:
-                if rm in probe_resp.body_text:
-                    signals.append(f"arbitrary_file_content_read:{hashlib.sha256(rm.encode()).hexdigest()[:10]}")
+            probe_req_serialized = json.dumps(spec.probe_request, ensure_ascii=False)
+            if probe_resp.status_code < 400:
+                for rm in read_markers:
+                    # Reject self-echoed request strings so reflected query/form text cannot masquerade as LFI.
+                    if rm in probe_resp.body_text and rm not in probe_req_serialized:
+                        signals.append(f"arbitrary_file_content_read:{hashlib.sha256(rm.encode()).hexdigest()[:10]}")
 
         elif inv == "csrf_state_mutation":
             if _has_substantive_state_mutation(diff, assertions):
@@ -875,7 +898,22 @@ class DeterministicOracle:
                 ctrl_after = self.lab.capture_state()
                 ctrl_diff = compute_state_diff(ctrl_before, ctrl_after)
                 expect_blocked = bool(spec.counterfactual_control.get("expect_blocked", True))
-                if expect_blocked and _has_substantive_state_mutation(ctrl_diff, spec.assertions):
+                ctrl_violated = False
+                ctrl_signals: list[str] = []
+                if ctrl_resp.trace_id:
+                    ctrl_trace = self.telemetry.read_trace(ctrl_resp.trace_id)
+                    ctrl_spec = replace(
+                        spec,
+                        actor=ctrl_actor if ctrl_actor in PROBE_ACTORS else spec.actor,
+                        probe_request=dict(spec.counterfactual_control["request"]),
+                    )
+                    ctrl_violated, _, ctrl_signals = self.evaluate_single_cycle(
+                        ctrl_spec,
+                        ctrl_resp,
+                        ctrl_trace,
+                        ctrl_diff,
+                    )
+                if expect_blocked and (_has_substantive_state_mutation(ctrl_diff, spec.assertions) or ctrl_violated):
                     counterfactual_blocked_ok = False
                 ctrl_sha = _atomic_write_json(
                     hyp_dir / "counterfactual_control.json",
@@ -883,6 +921,8 @@ class DeterministicOracle:
                         "actor": ctrl_actor,
                         "expect_blocked": expect_blocked,
                         "counterfactual_blocked_ok": counterfactual_blocked_ok,
+                        "control_violated": ctrl_violated,
+                        "control_signals": ctrl_signals,
                         "http_status": ctrl_resp.status_code,
                         "state_diff": ctrl_diff.to_dict(),
                     },

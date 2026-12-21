@@ -17,7 +17,33 @@ class SupervisorControl:
         self.traces_dir.mkdir(parents=True, exist_ok=True)
         self.command_file = self.traces_dir / "supervisor_control.jsonl"
         self.status_file = self.traces_dir / "supervisor_status.json"
-        self._cursor = 0
+        self.cursor_file = self.traces_dir / "supervisor_cursor.json"
+        self._cursor = self._load_cursor()
+
+    def _load_cursor(self) -> int:
+        try:
+            doc = json.loads(self.cursor_file.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return max(0, int(doc.get("cursor") or 0))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
+        return 0
+
+    def _save_cursor(self, cursor: int) -> None:
+        tmp = self.cursor_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"cursor": max(0, int(cursor))}), encoding="utf-8")
+        os.replace(tmp, self.cursor_file)
+
+    def reset_cursor_to_end(self) -> None:
+        """Advance cursor past stale commands from previous runs before starting a new run."""
+        if not self.command_file.is_file():
+            self._cursor = 0
+        else:
+            try:
+                self._cursor = len(self.command_file.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                self._cursor = 0
+        self._save_cursor(self._cursor)
 
     def publish(self, command: str, *, text: str = "") -> Path:
         cmd = str(command or "").strip().lower()
@@ -35,6 +61,9 @@ class SupervisorControl:
             lines = self.command_file.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return []
+        if self._cursor > len(lines):
+            # File was truncated or rotated externally.
+            self._cursor = 0
         events: list[dict[str, Any]] = []
         for line in lines[self._cursor :]:
             try:
@@ -43,7 +72,9 @@ class SupervisorControl:
                 continue
             if isinstance(doc, dict):
                 events.append(doc)
-        self._cursor = len(lines)
+        if len(lines) != self._cursor:
+            self._cursor = len(lines)
+            self._save_cursor(self._cursor)
         return events
 
     def write_status(self, *, state: str, run_id: str, detail: str = "") -> None:

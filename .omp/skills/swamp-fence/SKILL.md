@@ -78,9 +78,9 @@ python -m sf.cli up
 ```
 
 ### 2. Discover & Stage Target Plugin (Check Target Hygiene)
-Search WordPress.org candidates matching Wordfence sweet-spot tiers (`bounty_viability.recommendation == PRIME_SWEET_SPOT`):
+Search WordPress.org candidates matching active scope (`holiday_slowdown` sweet spot `2,000–45,000` installs, minimum `1,000+`):
 ```bash
-python -m sf.cli intake search --min-installs 50000 --limit 25
+python -m sf.cli intake search --min-installs 2000 --limit 25
 ```
 Stage source code + install unmodified plugin into Docker WP lab + build blind `attack_surface_atlas.json` & `slice_report.json`:
 ```bash

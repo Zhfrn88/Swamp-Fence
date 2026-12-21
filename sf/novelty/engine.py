@@ -34,6 +34,26 @@ class NoveltyMission:
         }
 
 
+_LOW_SIGNAL_RELAY_TOKENS = (
+    "flush_rewrite_rules",
+    "rewrite_rules",
+    "clear_cache",
+    "purge_cache",
+    "delete_transient",
+    "clean_transient",
+    "cleanup_log",
+    "cron_heartbeat",
+    "maybe_disable_cache",
+    "dismiss_notice",
+    "hide_notice",
+)
+
+
+def _is_low_signal_relay(entity_id: str, consumer_symbol_id: str) -> bool:
+    blob = f"{entity_id} {consumer_symbol_id}".lower()
+    return any(tok in blob for tok in _LOW_SIGNAL_RELAY_TOKENS)
+
+
 def _citation(symbol: Any) -> dict[str, Any]:
     return {
         "symbol_id": str(getattr(symbol, "symbol_id", "")),
@@ -96,6 +116,17 @@ def derive_novelty_missions(
         guards = set(flow.get("producer_guard_categories") or [])
         if guards & {"role_or_capability", "tenant_or_owner_binding"}:
             continue
+        state_entity_id = str(flow.get("state_entity_id") or "")
+        prod_auth = str(getattr(producer, "default_auth", "unknown") or "unknown").lower()
+        relay_priority = 96.0
+        if "unauth" in prod_auth or "public" in prod_auth:
+            relay_priority += 4.0
+        elif "subscriber" in prod_auth or "customer" in prod_auth:
+            relay_priority += 2.0
+        elif "admin" in prod_auth:
+            relay_priority -= 15.0
+        if _is_low_signal_relay(state_entity_id, consumer.symbol_id):
+            relay_priority -= 50.0
         missions.append(
             NoveltyMission(
                 mission_id=f"NM-RELAY-{idx + 1:03d}",
@@ -104,14 +135,14 @@ def derive_novelty_missions(
                     f"`{producer.symbol_id}` writes state later consumed by privileged `{consumer.symbol_id}` "
                     "without a strong producer authorization or ownership binding."
                 ),
-                evidence=[_citation(producer), _citation(consumer), {"state_entity_id": flow.get("state_entity_id")}],
+                evidence=[_citation(producer), _citation(consumer), {"state_entity_id": state_entity_id}],
                 checks=[
                     "Plant only benign state through the public/low-privilege writer.",
                     "Trigger or wait for the consumer and capture the exact privileged side effect.",
                     "Run a counterfactual with administrator-created state and compare provenance.",
                 ],
                 suggested_actors=["unauthenticated", "subscriber", "contributor"],
-                priority=99.0,
+                priority=relay_priority,
             )
         )
 

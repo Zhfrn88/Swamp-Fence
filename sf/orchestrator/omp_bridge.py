@@ -148,6 +148,17 @@ _FORBIDDEN_TOOL_PATH_TOKENS = (
 )
 
 
+_LINE_RANGE_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$")
+
+
+def _strip_line_range_suffix(path_str: str) -> str:
+    """Strip OMP `:start-end` or `#L10-L20` line-range annotations without stripping Windows drive letters."""
+    s = (path_str or "").strip()
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        return s[:2] + _LINE_RANGE_SUFFIX_RE.sub("", s[2:])
+    return _LINE_RANGE_SUFFIX_RE.sub("", s)
+
+
 def _check_tool_args_blind_sandbox(args: Any, blind_root: Path | None) -> None:
     """Block read/grep/glob calls attempting to leave the isolated plugin directory or inspect advisory stores."""
     if blind_root is None:
@@ -165,7 +176,7 @@ def _check_tool_args_blind_sandbox(args: Any, blind_root: Path | None) -> None:
         if isinstance(val, dict):
             for k, v in val.items():
                 if k in ("path", "file", "dir", "directory", "cwd") and isinstance(v, str) and v.strip():
-                    raw_p = Path(v.strip())
+                    raw_p = Path(_strip_line_range_suffix(v.strip()))
                     cand = (resolved_root / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
                     try:
                         cand.relative_to(resolved_root)
@@ -454,7 +465,7 @@ class OMPHeadlessBridge:
                 return LLMResponse(
                     call_id=call_id,
                     role=role,
-                    model=active_model,
+                    model=model,
                     gateway=gateway,
                     parsed_json=cached_doc.get("parsed_json"),
                     raw_text=raw_txt,

@@ -1014,12 +1014,14 @@ class SwampFenceOrchestrator:
                 tmeta = load_target_meta(store.engagement_dir)
                 t_installs = int(tmeta["active_installs"]) if tmeta.get("active_installs") is not None else None
                 t_closed = bool(tmeta.get("is_closed"))
+                is_holiday = bool(self.sf_config.is_holiday_slowdown())
                 try:
                     promoted_doc = store.promote_confirmed(
                         hyp_id,
                         oracle_res,
                         active_installs=t_installs,
                         is_closed=t_closed,
+                        holiday_slowdown=is_holiday,
                     )
                 except InvariantViolationError:
                     store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_OUT_OF_SCOPE)
@@ -1029,6 +1031,7 @@ class SwampFenceOrchestrator:
                     store.reports_dir,
                     active_installs=t_installs,
                     is_closed=t_closed,
+                    holiday_slowdown=is_holiday,
                 )
                 store.mark_slice_processed(run_id, slice_obj.slice_id, STATUS_CONFIRMED)
             else:
@@ -1056,9 +1059,10 @@ class SwampFenceOrchestrator:
         dossier_gen = WordfenceDossierGenerator()
         emitted_dossiers: list[dict[str, Any]] = []
         novelty_records: list[dict[str, Any]] = []
+        is_holiday_post = bool(self.sf_config.is_holiday_slowdown())
 
         for hyp_doc in confirmed:
-            dos = dossier_gen.write_dossier(hyp_doc, store.reports_dir)
+            dos = dossier_gen.write_dossier(hyp_doc, store.reports_dir, holiday_slowdown=is_holiday_post)
             nov = novelty_assessor.assess(
                 hyp_doc,
                 severity_rating=dos.cvss.rating,
@@ -1071,7 +1075,7 @@ class SwampFenceOrchestrator:
                     str(hyp_doc["hypothesis_id"]),
                     nov.related_advisories,
                 )
-                dos = dossier_gen.write_dossier(updated_dup, store.reports_dir)
+                dos = dossier_gen.write_dossier(updated_dup, store.reports_dir, holiday_slowdown=is_holiday_post)
             emitted_dossiers.append(dos.to_dict())
 
         final_confirmed = store.list_hypotheses(run_id=run_id, status=STATUS_CONFIRMED)

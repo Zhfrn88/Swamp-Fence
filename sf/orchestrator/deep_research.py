@@ -54,7 +54,7 @@ from ..wp_slicer.deep_surface import (
 )
 from ..wp_slicer.runner import PhpAstRunner, SlicerExecutionError
 from .config import SwampFenceConfig
-from .omp_bridge import LLMResponse, OMPHeadlessBridge
+from .omp_bridge import LLMResponse, OMPHeadlessBridge, _strip_line_range_suffix
 from .supervisor import SupervisorControl
 from .prompts import (
     DEFAULT_LAB_FIXTURES,
@@ -685,9 +685,10 @@ class DeepResearchEngine:
         seen: set[str] = set()
         for tc in tool_calls:
             if tc.get("tool") == "read" and isinstance(tc.get("args"), dict):
-                p = str(tc["args"].get("path") or tc["args"].get("file") or "").strip().replace("\\", "/")
-                if p:
-                    seen.add(p.lstrip("./"))
+                raw_p = str(tc["args"].get("path") or tc["args"].get("file") or "").strip().replace("\\", "/")
+                clean_p = _strip_line_range_suffix(raw_p).lstrip("./")
+                if clean_p:
+                    seen.add(clean_p)
         return seen
 
     def _write_summary_brief(
@@ -861,6 +862,7 @@ class DeepResearchEngine:
         traces_jsonl = store.traces_dir / f"{run_id}.jsonl"
         audit_state_file = store.traces_dir / f"{run_id}_audit_state.json"
         supervisor = SupervisorControl(store.traces_dir)
+        supervisor.reset_cursor_to_end()
         supervisor.write_status(state="RUNNING", run_id=run_id, detail="Autonomous research active")
         journal_file.write_text(
             f"# Live Deep Research Journal — {resolved_slug} v{resolved_ver} ({run_id})\n\n",
@@ -1058,13 +1060,32 @@ class DeepResearchEngine:
                         "coverage_ratio": round(coverage_ratio, 3),
                         "target_coverage_ratio": self.config.min_code_coverage_ratio,
                     },
+                    "lab_probes_so_far": diagnostics["lab_probes"],
                     "recent_experiments": experiments_history[-12:],
+                    "top_derived_attack_leads": list(atlas.get("derived_attack_leads") or [])[:15],
+                    "top_unauth_entrypoints": [
+                        e for e in (atlas.get("all_entrypoints") or [])
+                        if str(e.get("default_auth") or "") in ("unauthenticated", "contributor_or_public")
+                    ][:20],
                     "priority_unread_files": priority_unread[:20],
                     "other_unread_files": unread_files[:20],
                     "novelty_missions": list(atlas.get("novelty_missions") or [])[:16],
                     "workflow_plans": list(atlas.get("workflow_plans") or [])[:20],
                     "novelty_scheduler": novelty_scheduler.snapshot(),
                 }
+                if verify_in_lab and diagnostics["lab_probes"] == 0 and round_num >= 2:
+                    pending_lab_feedback.append(
+                        {
+                            "status": "LAB_PROBE_REQUIRED_DIRECTIVE",
+                            "orchestrator_directive": (
+                                "Zero live Docker lab probes have executed yet. Do not stop at static reading only: "
+                                "pick the strongest reachable unauthenticated/subscriber endpoint, dynamic dispatch, "
+                                "or cross-component writer from `top_derived_attack_leads` / `top_unauth_entrypoints` / "
+                                "`active_novelty_mission`, read both sides if multi-step, and propose at least ONE "
+                                "concrete benign VerificationSpec experiment to test live in Docker this round."
+                            ),
+                        }
+                    )
                 user_prompt = json.dumps(
                     {
                         "round": round_num,
@@ -1081,18 +1102,20 @@ class DeepResearchEngine:
                             "Examine `blocking_code_excerpts` and white-box `sf-telemetry.php` trace whenever a probe returned 403/400/no-diff: "
                             "either trace how an unauthenticated/subscriber actor can satisfy or bypass that precondition (`setup_requests`/`nonce_harvest`), "
                             "or dismiss safely with exact `file:line` evidence and systematically read the top `priority_unread_files` to hunt cross-file logic flaws, "
-                            "state-machine desyncs, cross-component trust relays, peer asymmetry, `apply_filters` overrides, SQLi, file traversal, and second-order Stored XSS. "
+                            "state-machine desyncs, cross-component trust relays, peer asymmetry, `apply_filters` overrides, dynamic dispatch, and file/option/auth boundaries. "
                             "Use `novelty_missions` as adaptive hypotheses, not as proof. For a relay or state-machine mission, "
                             "use `workflow_plans` to preserve step order and state provenance. Do not collapse a three-step "
                             "workflow into a single endpoint probe. "
-                            "For the scheduled multi_step_workflow, every proposed experiment must include the exact "
+                            "During Holiday Slow-Down (Dec 15 - Jan 15), prioritize probes whose impact hits the 6 accepted High-Threat classes "
+                            "(Arbitrary File Upload/Read/Delete, Arbitrary Options Update, RCE, Auth Bypass to Admin, PrivEsc to Admin) — "
+                            "record SQLi/SSRF/XSS/IDOR/CSRF observations in `analysis_summary` with `DEFERRED_TO_EXPANDED_SCOPE`. "
+                            "If you discover a standalone single-step high-impact bug on a different endpoint during a workflow round, "
+                            "omit `workflow_id` (or set `\"standalone\": true`) so the orchestrator runs it in Docker immediately. "
+                            "For experiments targeting the scheduled multi_step_workflow, include the exact "
                             "workflow_id, a non-empty verification_spec.setup_requests containing a non-admin attacker step, at least two workflow_variants with different setup order, and a concrete "
                             "verification_spec.counterfactual_control.request. A pure auth bypass may omit the control "
-                            "only with a specific counterfactual_justification. Missing workflow fields are rejected "
-                            "before the lab runs, so repair the proposal in the same JSON turn. "
-                            "Return the exact active mission_id or workflow_id in the JSON before marking the track COMPLETE. "
-                            "design a multi-step setup plus a counterfactual control so the Oracle can distinguish attacker-created "
-                            "state from intended administrator-created state. "
+                            "only with a specific counterfactual_justification. "
+                            "Return the exact active mission_id or workflow_id in the JSON (and `\"mission_verdict\": \"FALSIFIED\"` if proven unreachable/harmless). "
                             "Use no more than 8 tool calls, then emit one compact JSON object."
                         ),
                     },
@@ -1195,7 +1218,20 @@ class DeepResearchEngine:
                 if concl_resp.session_path:
                     session_file = Path(concl_resp.session_path)
                 if concl_resp.parsed_json is not None and _valid_deep_round_payload(concl_resp.parsed_json):
-                    resp = concl_resp
+                    # Preserve the original round's native read/grep/glob traces, thinking, and usage
+                    # instead of overwriting them with the tool-free conclusion retry response.
+                    merged_tools = tuple(resp.tool_calls) + tuple(concl_resp.tool_calls)
+                    merged_thinking = "\n\n".join(
+                        t for t in (resp.thinking_text, concl_resp.thinking_text) if t and t.strip()
+                    )
+                    resp = replace(
+                        concl_resp,
+                        tool_calls=merged_tools,
+                        thinking_text=merged_thinking,
+                        input_tokens=resp.input_tokens + concl_resp.input_tokens,
+                        output_tokens=resp.output_tokens + concl_resp.output_tokens,
+                        total_tokens=resp.total_tokens + concl_resp.total_tokens,
+                    )
                     diagnostics["agent_conclusion_successes"] += 1
                     self._emit_live(journal_file, "  [CONCLUSION] recovered a structured result")
                 else:
@@ -1352,11 +1388,10 @@ class DeepResearchEngine:
             if not parsed_mission_id:
                 parsed_mission_id = str(parsed.get("workflow_id") or "").strip()
             if not parsed_mission_id and proposed_experiments:
-                parsed_mission_id = str(proposed_experiments[0].get("mission_id") or "").strip()
-            if not parsed_mission_id and active_novelty_mission:
-                parsed_mission_id = str(active_novelty_mission.get("mission_id") or "")
+                parsed_mission_id = str(proposed_experiments[0].get("mission_id") or proposed_experiments[0].get("workflow_id") or "").strip()
             round_executed_experiments = 0
             round_outcome = "no_signal"
+            declared_mission_verdict = str(parsed.get("mission_verdict") or "").strip().lower()
 
             for e_idx, exp in enumerate(proposed_experiments, start=1):
                 lead_id = str(exp.get("lead_id") or f"R{round_num:02d}-E{e_idx}")
@@ -1368,7 +1403,31 @@ class DeepResearchEngine:
                 if sev_tier not in ("CRITICAL", "HIGH", "MEDIUM"):
                     sev_tier = "HIGH"
 
-                workflow_contract_error = _workflow_contract_error(exp, active_novelty_mission)
+                # Enforce the strict multi-step workflow contract when this experiment targets the active
+                # workflow mission, while never blocking an independent high-impact single-step finding
+                # discovered on another endpoint during the same round.
+                active_wf_id = str((active_novelty_mission or {}).get("mission_id") or "").strip()
+                exp_targets_workflow = bool(
+                    isinstance(active_novelty_mission, dict)
+                    and str(active_novelty_mission.get("axis") or "") == "multi_step_workflow"
+                    and not bool(exp.get("standalone"))
+                    and (
+                        str(exp.get("workflow_id") or "").strip() == active_wf_id
+                        or str(exp.get("mission_id") or "").strip() == active_wf_id
+                        or (
+                            bool(exp.get("workflow_id"))
+                        )
+                        or (
+                            not str(exp.get("workflow_id") or "").strip()
+                            and not str(exp.get("mission_id") or "").strip()
+                            and isinstance((exp.get("verification_spec") or {}).get("setup_requests"), list)
+                            and bool((exp.get("verification_spec") or {}).get("setup_requests"))
+                        )
+                    )
+                )
+                workflow_contract_error = (
+                    _workflow_contract_error(exp, active_novelty_mission) if exp_targets_workflow else None
+                )
                 if workflow_contract_error:
                     diagnostics["workflow_contract_rejections"] += 1
                     self._emit_live(journal_file, f"  [WORKFLOW CONTRACT] {lead_id}: {workflow_contract_error}")
@@ -1440,7 +1499,7 @@ class DeepResearchEngine:
                     diagnostics["adaptive_pivots"] += 1
                     pivot_pending = False
 
-                if isinstance(active_novelty_mission, dict) and str(active_novelty_mission.get("axis") or "") == "multi_step_workflow":
+                if exp_targets_workflow:
                     diagnostics["workflow_experiments_accepted"] += 1
                     if vspec_obj.counterfactual_control:
                         diagnostics["workflow_counterfactual_controls"] += 1
@@ -1679,7 +1738,7 @@ class DeepResearchEngine:
                     calls_spent += 1
 
                     if sk_resp.fatal_gateway_error or sk_resp.parsed_json is None:
-                        sk_call = self._record_call(
+                        self._record_call(
                             store,
                             run_id=run_id,
                             slice_id=f"DEEP-R{round_num:03d}-{lead_id}",
@@ -1687,15 +1746,16 @@ class DeepResearchEngine:
                             resp=sk_resp,
                             decision="SKEPTIC_ERROR",
                         )
-                        store.record_skeptic_review(
-                            hyp_id,
-                            skeptic_call_id=sk_call.call_id,
-                            skeptic_model=self.skeptic_model,
-                            decision="REJECT_FALSE_POSITIVE",
-                            reasons=[sk_resp.error or "Skeptic did not return valid JSON"],
-                        )
+                        # Keep hypothesis PENDING instead of falsely labeling an infra/gateway error as
+                        # REJECT_FALSE_POSITIVE (anti-false-clean integrity invariant).
                         pending_lab_feedback.append(
-                            {"lead_id": lead_id, "skeptic_verdict": "ERROR", "reasons": [sk_resp.error]}
+                            {
+                                "lead_id": lead_id,
+                                "skeptic_verdict": "SKEPTIC_ERROR",
+                                "hypothesis_id": hyp_id,
+                                "reasons": [sk_resp.error or "Skeptic did not return valid JSON"],
+                                "orchestrator_directive": "Skeptic failed due to transport/JSON error. Hypothesis remains PENDING — do not dismiss it as safe.",
+                            }
                         )
                         continue
 
@@ -1707,7 +1767,7 @@ class DeepResearchEngine:
                             violated_invariant=violated_inv,
                         )
                     except SpecValidationError as exc:
-                        sk_call = self._record_call(
+                        self._record_call(
                             store,
                             run_id=run_id,
                             slice_id=f"DEEP-R{round_num:03d}-{lead_id}",
@@ -1715,12 +1775,14 @@ class DeepResearchEngine:
                             resp=sk_resp,
                             decision="SKEPTIC_PARSE_ERROR",
                         )
-                        store.record_skeptic_review(
-                            hyp_id,
-                            skeptic_call_id=sk_call.call_id,
-                            skeptic_model=self.skeptic_model,
-                            decision="REJECT_FALSE_POSITIVE",
-                            reasons=[str(exc)],
+                        pending_lab_feedback.append(
+                            {
+                                "lead_id": lead_id,
+                                "skeptic_verdict": "SKEPTIC_PARSE_ERROR",
+                                "hypothesis_id": hyp_id,
+                                "reasons": [str(exc)],
+                                "orchestrator_directive": "Skeptic output failed schema validation. Hypothesis remains PENDING.",
+                            }
                         )
                         continue
 
@@ -1765,7 +1827,7 @@ class DeepResearchEngine:
                     self._emit_live(journal_file, f"  [ORACLE ERROR] {hyp_id}: {exc}")
                     continue
 
-                if isinstance(active_novelty_mission, dict) and str(active_novelty_mission.get("axis") or "") == "multi_step_workflow":
+                if exp_targets_workflow:
                     diagnostics["replay_variants_exercised"] += len(active_spec.workflow_variants)
 
                 if oracle_res.passed:
@@ -1814,11 +1876,26 @@ class DeepResearchEngine:
                         {"lead_id": lead_id, "oracle_verdict": oracle_res.verdict, "signals": oracle_res.signals}
                     )
 
+            analysis_lower = latest_analysis.lower()
+            mission_explicitly_falsified = (
+                declared_mission_verdict in {"falsified", "safe", "dismissed", "unreachable"}
+                or (
+                    mission_ack_valid
+                    and round_executed_experiments == 0
+                    and any(tok in analysis_lower for tok in ("falsified", "unreachable by unauth", "no attacker-controlled state"))
+                )
+            )
+            effective_mission_outcome = (
+                "falsified"
+                if (round_outcome == "no_signal" and mission_explicitly_falsified)
+                else round_outcome
+            )
             novelty_scheduler.observe(
-                mission_id=parsed_mission_id,
+                mission_id=parsed_mission_id or None,
                 track_status=str(parsed.get("track_status") or "IN_PROGRESS"),
                 experiment_count=round_executed_experiments,
-                outcome=round_outcome,
+                outcome=effective_mission_outcome,
+                acknowledged=mission_ack_valid,
             )
 
             # Advance tracks cleanly & enforce strict Codebase Coverage Gate (prevent 20-minute superficial exits)
@@ -1957,6 +2034,7 @@ class DeepResearchEngine:
         dossiers: list[dict[str, Any]] = []
         novelty_records: list[dict[str, Any]] = []
 
+        is_holiday = self._is_holiday_slowdown()
         for hyp_doc in confirmed:
             tmeta = load_target_meta(store.engagement_dir)
             t_installs = int(tmeta["active_installs"]) if tmeta.get("active_installs") is not None else None
@@ -1966,6 +2044,7 @@ class DeepResearchEngine:
                 store.reports_dir,
                 active_installs=t_installs,
                 is_closed=t_closed,
+                holiday_slowdown=is_holiday,
             )
             nov = novelty_assessor.assess(
                 hyp_doc,
@@ -1982,6 +2061,7 @@ class DeepResearchEngine:
                     store.reports_dir,
                     active_installs=t_installs,
                     is_closed=t_closed,
+                    holiday_slowdown=is_holiday,
                 )
             dossiers.append(dos.to_dict())
 

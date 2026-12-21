@@ -207,7 +207,7 @@ export default async function (pi: any) {
   });
 
   register("sf-intake", {
-    description: "Cari kandidat plugin WordPress.org Standard Paid Tier (default >=50,000 installs, mis. /sf-intake --min-installs 50000 --limit 25)",
+    description: "Cari kandidat plugin WordPress.org sesuai scope aktif (Holiday Slow-Down: >=1,000 installs, sweet spot 2,000–45,000)",
     async handler(args: string, ctx: any) {
       const tokens = splitArgs(args);
       const res = await runSF(["intake", "search", ...tokens], 45_000);
@@ -291,26 +291,29 @@ export default async function (pi: any) {
       let huntArgs = [
         "hunt",
         "--targets-file",
-        "targets_50k_paid.txt",
+        "targets_holiday_queue.txt",
         "--continue-after-hit",
         "--depth",
         "deep",
         "--auto-up",
       ];
       if (selectFn) {
-        const tier = await selectFn("Pilih Mode Autonomous Wordfence Bug Bounty Hunting (Standard Tier >=50,000 Installs):", [
-          "1. Deep Hunt 10 Target Terverifikasi >=50K (targets_50k_paid.txt, lanjut semua 10 plugin)",
-          "2. Deep Marathon 2 Jam x 10 Target >=50K (targets_50k_paid.txt, >=120 menit/plugin)",
-          "3. Deep Auto-Search WP.org >=50,000 Installs (Top 10, berhenti di hit pertama)",
-          "4. Deep Hunt Target Aktif Saat Ini (/sf-target)",
+        const tier = await selectFn("Pilih Mode Autonomous Wordfence Bug Bounty Hunting:", [
+          "1. Deep Holiday Queue (>=1,000–30,000 installs, targets_holiday_queue.txt, lanjut semua)",
+          "2. Deep Marathon 2 Jam x Holiday Queue (targets_holiday_queue.txt, >=120 menit/plugin)",
+          "3. Deep Auto-Search WP.org Sweet-Spot 2,000–45,000 Installs (Top 10, berhenti di hit pertama)",
+          "4. Deep Hunt 10 Target >=50K (targets_50k_paid.txt, standard tier)",
+          "5. Deep Hunt Target Aktif Saat Ini (/sf-target)",
         ]);
         if (!tier) return;
         const choice = String(tier);
         if (choice.startsWith("2.")) {
-          huntArgs = ["hunt", "--targets-file", "targets_50k_paid.txt", "--continue-after-hit", "--2h", "--auto-up"];
+          huntArgs = ["hunt", "--targets-file", "targets_holiday_queue.txt", "--continue-after-hit", "--2h", "--auto-up"];
         } else if (choice.startsWith("3.")) {
-          huntArgs = ["hunt", "--min-installs", "50000", "--max-installs", "0", "--max-plugins", "10", "--depth", "deep", "--auto-up"];
+          huntArgs = ["hunt", "--min-installs", "2000", "--max-installs", "45000", "--max-plugins", "10", "--depth", "deep", "--auto-up"];
         } else if (choice.startsWith("4.")) {
+          huntArgs = ["hunt", "--targets-file", "targets_50k_paid.txt", "--continue-after-hit", "--depth", "deep", "--auto-up"];
+        } else if (choice.startsWith("5.")) {
           huntArgs = ["hunt", "--active", "--depth", "deep", "--auto-up"];
         }
       }
