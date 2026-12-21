@@ -294,11 +294,11 @@ class DeepResearchConfig:
     """Budget & depth tuning for iterative deep zero-day investigations."""
 
     research_depth: str = "deep"  # deep | deep_2h
-    max_tokens_per_run: int = 2_500_000
-    max_llm_calls_per_run: int = 200
+    max_tokens_per_run: int = 500_000_000
+    max_llm_calls_per_run: int = 1000
     min_duration_minutes: int = 0
-    max_duration_minutes: int = 180
-    max_rounds: int = 50
+    max_duration_minutes: int = 360
+    max_rounds: int = 200
     min_code_coverage_ratio: float = 0.85
     turn_timeout_sec: int = 420
     thinking_level: str = "high"

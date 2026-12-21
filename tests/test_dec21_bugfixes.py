@@ -70,6 +70,10 @@ class Dec21BugfixRegressionTests(unittest.TestCase):
             _strip_line_range_suffix("includes/a.php#L10-L40"),
             "includes/a.php",
         )
+        self.assertEqual(
+            _strip_line_range_suffix("includes/api-wp/class-api-base.php:60-109:raw"),
+            "includes/api-wp/class-api-base.php",
+        )
         extracted = DeepResearchEngine._extract_read_files(
             (
                 {"tool": "read", "args": {"path": "includes/admin/class-ur-admin.php:1-180"}},

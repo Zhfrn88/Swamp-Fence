@@ -53,15 +53,15 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 class TokenBudgetPolicy:
     """Research budget & depth policy supporting quick slice triage, deep audits, and 2-hour zero-day marathons."""
 
-    max_tokens_per_run: int = 2_500_000
-    max_llm_calls_per_run: int = 200
-    max_slices_per_plugin: int = 80
+    max_tokens_per_run: int = 500_000_000
+    max_llm_calls_per_run: int = 1000
+    max_slices_per_plugin: int = 120
     min_slice_priority_score: float = 20.0
     allow_one_hop_symbol_expansion: bool = True
     research_depth: str = "deep"  # quick | deep | deep_2h
     min_duration_minutes: int = 0
-    max_duration_minutes: int = 180
-    max_investigation_rounds: int = 50
+    max_duration_minutes: int = 360
+    max_investigation_rounds: int = 200
     min_code_coverage_ratio: float = 0.85
 
     def to_dict(self) -> dict[str, Any]:

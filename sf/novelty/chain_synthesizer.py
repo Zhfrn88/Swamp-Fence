@@ -73,16 +73,39 @@ _LOW_SIGNAL_HOUSEKEEPING = (
     "flush_rewrite_rules",
     "rewrite_rules",
     "clear_cache",
+    "clearcache",
     "purge_cache",
     "delete_transient",
     "clean_transient",
     "cleanup_log",
     "cron_heartbeat",
     "maybe_disable_cache",
+    "maybe_record_sync",
+    "has_synced",
+    "synced_at",
     "dismiss_notice",
     "hide_notice",
     "rating_notice",
 )
+
+_VENDOR_PATH_MARKERS = (
+    "/vendor/",
+    "/node_modules/",
+    "/action-scheduler/",
+    "/freemius/",
+    "/composer/",
+    "/phpunit/",
+    "/tests/",
+    "/wp-cli/",
+    "vendor/",
+    "action-scheduler/",
+    "freemius/",
+)
+
+
+def _is_vendor_file(rel_file: str) -> bool:
+    norm = (rel_file or "").replace("\\", "/").lower()
+    return any(m in norm for m in _VENDOR_PATH_MARKERS)
 
 _ADMIN_CAP_PATTERN = re.compile(
     r"current_user_can\s*\(\s*['\"](?:manage_options|manage_network|manage_network_options|"
@@ -291,7 +314,9 @@ def synthesize_multi_hop_chains(
 
     # 0. Merge any AST symbols not present in pkg_doc.symbols so 100% of parsed PHP functions are reachable.
     for sid, ast_s in ast_syms.items():
-        if sid in symbols or not isinstance(ast_s, dict):
+        if sid in symbols:
+            continue
+        if not isinstance(ast_s, dict) or _is_vendor_file(str(ast_s.get("file") or "")):
             continue
         symbols[sid] = type(
             "_AstSym",
@@ -329,6 +354,8 @@ def synthesize_multi_hop_chains(
             _add_edge(sid, str(callee), "CALLS")
     for sid, ast_s in ast_syms.items():
         if not isinstance(ast_s, dict):
+            continue
+        if _is_vendor_file(str(ast_s.get("file") or "")):
             continue
         for callee in (ast_s.get("calls") or ast_s.get("callees") or ()):
             if isinstance(callee, dict):
@@ -384,10 +411,12 @@ def synthesize_multi_hop_chains(
     sym_guard: dict[str, tuple[bool, list[str]]] = {}
     for sid, sym in symbols.items():
         ast_s = ast_syms.get(sid)
+        sym_guard[sid] = _has_real_strong_guard(sym, ast_s)
+        if _is_vendor_file(str(getattr(sym, "file", "") or "")):
+            continue
         sinks = _detect_sinks(str(getattr(sym, "code", "") or ""), (ast_s or {}).get("sinks") or ())
         if sinks and not _is_housekeeping(sid):
             sym_sinks[sid] = sinks
-        sym_guard[sid] = _has_real_strong_guard(sym, ast_s)
 
     # 3. Identify ALL unprivileged entrypoints from BOTH PKG (17) AND AST inventory (100%!)
     # This ensures wp_ajax_nopriv, wp_lifecycle_public (init/setup_theme/template_redirect), REST,

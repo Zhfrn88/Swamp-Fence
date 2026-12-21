@@ -148,7 +148,7 @@ _FORBIDDEN_TOOL_PATH_TOKENS = (
 )
 
 
-_LINE_RANGE_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$")
+_LINE_RANGE_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?(?::raw)?|:raw|#L\d+(?:-L?\d+)?)$", re.IGNORECASE)
 
 
 def _strip_line_range_suffix(path_str: str) -> str:
