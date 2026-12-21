@@ -97,9 +97,38 @@ _DYNAMIC_OPTION_WRITE_RE = re.compile(
 )
 
 
+_NOISE_EDGE_TARGETS = (
+    "::instance",
+    "::get_instance",
+    "::init",
+    "::hooks",
+    "::register",
+)
+
+_NOISE_ENTRY_SUBSTRINGS = (
+    "enqueue_scripts",
+    "enqueue_assets",
+    "enqueue_editor_assets",
+    "enqueue_style",
+    "admin_notices",
+    "plugin_action_links",
+    "plugin_row_meta",
+)
+
+
 def _is_housekeeping(text: str) -> bool:
     low = (text or "").lower()
     return any(tok in low for tok in _LOW_SIGNAL_HOUSEKEEPING)
+
+
+def _is_noise_call_edge(target_symbol: str) -> bool:
+    low = (target_symbol or "").lower()
+    return any(low.endswith(suf) for suf in _NOISE_EDGE_TARGETS)
+
+
+def _is_noise_entry(symbol_id: str, route: str) -> bool:
+    blob = f"{symbol_id} {route}".lower()
+    return any(tok in blob for tok in _NOISE_ENTRY_SUBSTRINGS)
 
 
 def _auth_tier(default_auth: str, route: str = "") -> tuple[str, int]:
@@ -288,6 +317,8 @@ def synthesize_multi_hop_chains(
     def _add_edge(src: str, dst: str, kind: str, label: str = "") -> None:
         if src == dst or src not in symbols or dst not in symbols:
             return
+        if kind == "CALLS" and _is_noise_call_edge(dst):
+            return
         k = (src, dst, kind, label)
         if k not in seen_edge:
             seen_edge.add(k)
@@ -376,7 +407,7 @@ def synthesize_multi_hop_chains(
             if str(ep.get("kind") or "") == "rest_route":
                 ep_auth = "unauthenticated"
         auth_label, rank = _auth_tier(ep_auth, route)
-        if rank <= 2 and not _is_housekeeping(f"{cb} {route}") and (cb, route) not in seen_entries:
+        if rank <= 2 and not _is_housekeeping(f"{cb} {route}") and not _is_noise_entry(cb, route) and (cb, route) not in seen_entries:
             seen_entries.add((cb, route))
             entries.append((rank, cb, route, auth_label))
     for sid, sym in symbols.items():
@@ -384,7 +415,7 @@ def synthesize_multi_hop_chains(
             continue
         route = str(getattr(sym, "entrypoint_route", "") or "")
         auth_label, rank = _auth_tier(str(getattr(sym, "default_auth", "unknown")), route)
-        if rank <= 2 and not _is_housekeeping(f"{sid} {route}") and (sid, route) not in seen_entries:
+        if rank <= 2 and not _is_housekeeping(f"{sid} {route}") and not _is_noise_entry(sid, route) and (sid, route) not in seen_entries:
             seen_entries.add((sid, route))
             entries.append((rank, sid, route, auth_label))
     entries.sort(key=lambda t: (t[0], t[1], t[2]))
