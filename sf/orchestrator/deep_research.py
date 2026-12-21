@@ -2136,7 +2136,11 @@ class DeepResearchEngine:
                 completed_tracks.append(active_track_id)
                 next_track_id = str(parsed.get("next_track") or "").strip()
                 next_track_focus = str(parsed.get("next_track_focus") or "").strip()
-                if next_track_id and next_track_id not in {track_id for track_id, _ in track_plan}:
+                if (
+                    next_track_id
+                    and len(track_plan) < len(RESEARCH_TRACKS) + 2
+                    and next_track_id not in {track_id for track_id, _ in track_plan}
+                ):
                     track_plan.insert(
                         min(track_idx + 1, len(track_plan)),
                         (
