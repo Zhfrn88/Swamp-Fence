@@ -14,8 +14,39 @@ class NoveltyScheduler:
     attempts: dict[str, int] = field(default_factory=dict)
     completed: set[str] = field(default_factory=set)
     dismissed: set[str] = field(default_factory=set)
+    dismissed_entities: set[str] = field(default_factory=set)
+    entity_failures: dict[str, int] = field(default_factory=dict)
     axis_attempts: dict[str, int] = field(default_factory=dict)
     max_attempts_per_mission: int = 3
+    max_failures_per_entity: int = 3
+
+    @staticmethod
+    def _entity_key(mission: dict[str, Any]) -> str:
+        explicit = str(mission.get("entity_id") or "").strip()
+        if explicit:
+            return explicit
+        mid = str(mission.get("mission_id") or "")
+        if mid.startswith("WF-"):
+            # Fallback for WF-<kind>:<entity>-<writer>-<reader>
+            parts = mid[3:].split("-", 2)
+            if parts and ":" in parts[0]:
+                return parts[0]
+        return ""
+
+    def dismiss_entity(self, entity_id: str) -> int:
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return 0
+        self.dismissed_entities.add(eid)
+        retired = 0
+        for m in self.missions:
+            mid = str(m.get("mission_id") or "")
+            if not mid or mid in self.completed or mid in self.dismissed:
+                continue
+            if self._entity_key(m) == eid:
+                self.dismissed.add(mid)
+                retired += 1
+        return retired
 
     def _effective_score(self, mission: dict[str, Any]) -> float:
         mid = str(mission.get("mission_id") or "")
@@ -32,6 +63,7 @@ class NoveltyScheduler:
         candidates = [
             m for m in self.missions
             if str(m.get("mission_id") or "") not in closed
+            and (not self._entity_key(m) or self._entity_key(m) not in self.dismissed_entities)
         ]
         if not candidates:
             return None
@@ -54,17 +86,20 @@ class NoveltyScheduler:
         experiment_count: int,
         outcome: str = "executed",
         acknowledged: bool = True,
+        entity_unreachable: bool = False,
     ) -> None:
         mid = str(mission_id or "").strip()
         if not mid:
             return
         new_attempts = self.attempts.get(mid, 0) + 1
         self.attempts[mid] = new_attempts
+        matched_entity = ""
         for m in self.missions:
             if str(m.get("mission_id") or "") == mid:
                 axis = str(m.get("axis") or "")
                 if axis:
                     self.axis_attempts[axis] = self.axis_attempts.get(axis, 0) + 1
+                matched_entity = self._entity_key(m)
                 break
 
         norm_status = str(track_status).upper()
@@ -86,6 +121,11 @@ class NoveltyScheduler:
             # Retire dead/falsified or exhausted missions so high-priority noise never loops forever.
             if mid not in self.completed:
                 self.dismissed.add(mid)
+            if matched_entity and acknowledged and norm_outcome in {"falsified", "safe_dismissed"}:
+                cnt = self.entity_failures.get(matched_entity, 0) + 1
+                self.entity_failures[matched_entity] = cnt
+                if entity_unreachable or cnt >= self.max_failures_per_entity:
+                    self.dismiss_entity(matched_entity)
 
     def snapshot(self) -> dict[str, Any]:
         closed = self.completed | self.dismissed
@@ -94,5 +134,16 @@ class NoveltyScheduler:
             "axis_attempts": dict(self.axis_attempts),
             "completed": sorted(self.completed),
             "dismissed": sorted(self.dismissed),
-            "remaining": max(0, len([m for m in self.missions if str(m.get("mission_id") or "") not in closed])),
+            "dismissed_entities": sorted(self.dismissed_entities),
+            "entity_failures": dict(self.entity_failures),
+            "remaining": max(
+                0,
+                len(
+                    [
+                        m for m in self.missions
+                        if str(m.get("mission_id") or "") not in closed
+                        and (not self._entity_key(m) or self._entity_key(m) not in self.dismissed_entities)
+                    ]
+                ),
+            ),
         }

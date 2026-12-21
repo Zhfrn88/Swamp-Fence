@@ -841,6 +841,7 @@ class DeepResearchEngine:
             novelty_portfolio.append(
                 {
                     "mission_id": workflow.get("workflow_id"),
+                    "entity_id": workflow.get("entity_id", ""),
                     "axis": "multi_step_workflow",
                     "hypothesis": workflow.get("hypothesis"),
                     "evidence": workflow.get("steps", []),
@@ -929,6 +930,10 @@ class DeepResearchEngine:
         calls_spent = 0
         final_status = "COMPLETED"
         session_file: Path | None = None
+        rounds_in_session = 0
+        session_rotated_this_round = False
+        MAX_ROUNDS_PER_SESSION = 8
+        MAX_SESSION_INPUT_TOKENS = 110_000
         completed_tracks: list[str] = []
         read_files_seen: set[str] = set()
         dismissed_notes: list[dict[str, Any]] = []
@@ -971,11 +976,64 @@ class DeepResearchEngine:
             "attacker_origin_valid_confirmations": 0,
             "adaptive_pivot_opportunities": 0,
             "adaptive_pivots": 0,
+            "session_rotations": 0,
+            "entities_dismissed": 0,
             "lab_feedback_classifications": {},
         }
 
+        _vendor_noise_markers = (
+            "/vendor/",
+            "/lib/",
+            "/libs/",
+            "/freemius/",
+            "/action-scheduler/",
+            "/node_modules/",
+            "/dist/",
+            "/build/",
+            "/languages/",
+            "/i18n/",
+            "/tests/",
+            "/templates/",
+            "/views/",
+            ".min.js",
+            ".asset.php",
+        )
+
+        def _is_vendor_or_noise_path(rel_path: str) -> bool:
+            norm = "/" + str(rel_path or "").replace("\\", "/").lower().lstrip("./")
+            return any(m in norm for m in _vendor_noise_markers)
+
         php_file_set = {f["file"] for f in files_inventory if f["ext"] in (".php", ".inc", ".phtml", ".js")}
         risk_ranked_files = list(atlas.get("priority_file_risk_map") or [])
+        referenced_files: set[str] = set()
+        for ep in atlas.get("all_entrypoints") or []:
+            if isinstance(ep, dict) and ep.get("file"):
+                referenced_files.add(str(ep["file"]).replace("\\", "/").lstrip("./"))
+        for ch in atlas.get("top_chain_slices") or []:
+            for hop in (ch.get("hops") or []) if isinstance(ch, dict) else []:
+                if isinstance(hop, dict) and hop.get("file"):
+                    referenced_files.add(str(hop["file"]).replace("\\", "/").lstrip("./"))
+        for wf in atlas.get("workflow_plans") or []:
+            for st in (wf.get("steps") or []) if isinstance(wf, dict) else []:
+                if isinstance(st, dict) and st.get("file"):
+                    referenced_files.add(str(st["file"]).replace("\\", "/").lstrip("./"))
+        focus_file_set = {
+            f for f in php_file_set
+            if not _is_vendor_or_noise_path(f)
+            and f.endswith((".php", ".inc", ".phtml"))
+            and (
+                f in referenced_files
+                or any(
+                    str(rf.get("file") or "") == f and float(rf.get("risk_score") or 0.0) >= 4.0
+                    for rf in risk_ranked_files
+                )
+            )
+        }
+        if not focus_file_set:
+            focus_file_set = {
+                f for f in php_file_set
+                if not _is_vendor_or_noise_path(f) and f.endswith((".php", ".inc", ".phtml"))
+            } or set(php_file_set)
 
         def _stream_cb(ev: dict[str, Any]) -> None:
             k = ev.get("kind")
@@ -1063,8 +1121,9 @@ class DeepResearchEngine:
                 php_file_set - read_files_seen - {str(rf.get("file") or "") for rf in priority_unread}
             )
             coverage_ratio = (len(read_files_seen & php_file_set) / max(1, len(php_file_set)))
+            focus_coverage_ratio = (len(read_files_seen & focus_file_set) / max(1, len(focus_file_set)))
 
-            if round_num == 1 or session_file is None:
+            if round_num == 1:
                 user_prompt = json.dumps(
                     {
                         "mission": "DEEP_WORDFENCE_ZERO_DAY_RESEARCH",
@@ -1106,8 +1165,14 @@ class DeepResearchEngine:
                         "files_read": len(read_files_seen & php_file_set),
                         "total_code_files": len(php_file_set),
                         "coverage_ratio": round(coverage_ratio, 3),
+                        "focus_files_read": len(read_files_seen & focus_file_set),
+                        "focus_code_files": len(focus_file_set),
+                        "focus_coverage_ratio": round(focus_coverage_ratio, 3),
                         "target_coverage_ratio": self.config.min_code_coverage_ratio,
                     },
+                    "session_rotated": session_rotated_this_round,
+                    "recent_dismissed_safely": dismissed_notes[-16:],
+                    "verified_files_read_sample": sorted(read_files_seen)[-40:],
                     "lab_probes_so_far": diagnostics["lab_probes"],
                     "recent_experiments": experiments_history[-12:],
                     "top_chain_slices": list(atlas.get("top_chain_slices") or [])[:6],
@@ -1200,6 +1265,8 @@ class DeepResearchEngine:
 
             tokens_spent += resp.total_tokens
             calls_spent += 1
+            rounds_in_session += 1
+            session_rotated_this_round = False
             if resp.session_path:
                 session_file = Path(resp.session_path)
             actual_read_files_this_turn = self._extract_read_files(resp.tool_calls)
@@ -1935,18 +2002,39 @@ class DeepResearchEngine:
                     and any(tok in analysis_lower for tok in ("falsified", "unreachable by unauth", "no attacker-controlled state"))
                 )
             )
+            entity_unreachable = any(
+                tok in analysis_lower
+                for tok in (
+                    "has no backing",
+                    "no backing table",
+                    "does not exist",
+                    "non-existent table",
+                    "nonexistent table",
+                    "not a real table",
+                    "synthetic entity",
+                )
+            )
             effective_mission_outcome = (
                 "falsified"
                 if (round_outcome == "no_signal" and mission_explicitly_falsified)
                 else round_outcome
             )
+            prev_dismissed_entities = len(novelty_scheduler.dismissed_entities)
             novelty_scheduler.observe(
                 mission_id=parsed_mission_id or None,
                 track_status=str(parsed.get("track_status") or "IN_PROGRESS"),
                 experiment_count=round_executed_experiments,
                 outcome=effective_mission_outcome,
                 acknowledged=mission_ack_valid,
+                entity_unreachable=entity_unreachable,
             )
+            if len(novelty_scheduler.dismissed_entities) > prev_dismissed_entities:
+                diagnostics["entities_dismissed"] = len(novelty_scheduler.dismissed_entities)
+                self._emit_live(
+                    journal_file,
+                    f"  [ENTITY DISMISSED] retired sibling missions for unreachable/exhausted entity "
+                    f"(total={diagnostics['entities_dismissed']})",
+                )
 
             # Advance tracks cleanly & enforce strict Codebase Coverage Gate (prevent 20-minute superficial exits)
             track_done = (
@@ -1981,20 +2069,40 @@ class DeepResearchEngine:
                 if track_idx < len(track_plan) - 1:
                     track_idx += 1
 
+            # Rotate OMP JSONL session before hitting 200K context rot (e.g. zen models).
+            rotate_reason = ""
+            if track_done:
+                rotate_reason = "track_complete"
+            elif resp.input_tokens >= MAX_SESSION_INPUT_TOKENS:
+                rotate_reason = f"input_tokens={resp.input_tokens}"
+            elif rounds_in_session >= MAX_ROUNDS_PER_SESSION:
+                rotate_reason = f"rounds_in_session={rounds_in_session}"
+            if rotate_reason and session_file is not None:
+                session_file = None
+                rounds_in_session = 0
+                session_rotated_this_round = True
+                diagnostics["session_rotations"] += 1
+                self._emit_live(
+                    journal_file,
+                    f"  [SESSION ROTATE] starting fresh 200K-clean context ({rotate_reason}, total={diagnostics['session_rotations']})",
+                )
+
             next_plan = str(parsed.get("next_plan") or "").strip().upper()
             all_tracks_done = len(completed_tracks) >= len(track_plan)
             elapsed_now_min = (time.monotonic() - started_mono) / 60.0
             coverage_now = len(read_files_seen & php_file_set) / max(1, len(php_file_set))
+            focus_coverage_now = len(read_files_seen & focus_file_set) / max(1, len(focus_file_set))
             high_risk_remaining = [
                 rf["file"]
                 for rf in risk_ranked_files
                 if float(rf.get("risk_score") or 0.0) >= 8.0
                 and str(rf.get("file") or "") in php_file_set
+                and not _is_vendor_or_noise_path(str(rf.get("file") or ""))
                 and str(rf.get("file") or "") not in read_files_seen
             ]
             coverage_met = (
-                (len(php_file_set) <= 1 and len(read_files_seen) >= 1)
-                or (coverage_now >= self.config.min_code_coverage_ratio and not high_risk_remaining)
+                (len(focus_file_set) <= 1 and len(read_files_seen) >= 1)
+                or (focus_coverage_now >= self.config.min_code_coverage_ratio and not high_risk_remaining)
             )
 
             audit_state_file.write_text(
@@ -2004,6 +2112,8 @@ class DeepResearchEngine:
                         "round": round_num,
                         "elapsed_minutes": round(elapsed_now_min, 2),
                         "coverage_ratio": round(coverage_now, 3),
+                        "focus_coverage_ratio": round(focus_coverage_now, 3),
+                        "focus_files_total": len(focus_file_set),
                         "files_read": sorted(read_files_seen),
                         "high_risk_unread": high_risk_remaining[:30],
                         "completed_tracks": completed_tracks,
@@ -2036,7 +2146,7 @@ class DeepResearchEngine:
                 final_status = "COMPLETED"
                 self._emit_live(
                     journal_file,
-                    f"[DEEP DONE] All {len(track_plan)} tracks + {coverage_now:.0%} codebase coverage completed in {elapsed_now_min:.1f}m.",
+                    f"[DEEP DONE] All {len(track_plan)} tracks + {focus_coverage_now:.0%} focus coverage ({coverage_now:.0%} raw) completed in {elapsed_now_min:.1f}m.",
                 )
                 break
 
@@ -2045,11 +2155,11 @@ class DeepResearchEngine:
             ):
                 if not all_tracks_done and track_idx < len(track_plan) - 1:
                     track_idx += 1
-                remaining_list = high_risk_remaining[:12] or sorted(php_file_set - read_files_seen)[:12]
+                remaining_list = high_risk_remaining[:12] or sorted(focus_file_set - read_files_seen)[:12]
                 pending_lab_feedback.append(
                     {
                         "orchestrator_directive": (
-                            f"COVERAGE & DEPTH GATE HELD EXIT: coverage={coverage_now:.0%} (target {self.config.min_code_coverage_ratio:.0%}), "
+                            f"COVERAGE & DEPTH GATE HELD EXIT: focus_coverage={focus_coverage_now:.0%} (raw={coverage_now:.0%}, target {self.config.min_code_coverage_ratio:.0%}), "
                             f"high_risk_unread={len(high_risk_remaining)}, tracks={len(completed_tracks)}/{len(track_plan)}, "
                             f"unclosed_multi_hop={len(unclosed_multi_hop)}, lab_probes={diagnostics['lab_probes']}, "
                             f"elapsed={elapsed_now_min:.1f}/{self.config.min_duration_minutes}m. "

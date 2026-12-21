@@ -51,11 +51,19 @@ _OPTION_CALL_RE = re.compile(
 )
 
 _USER_META_CALL_RE = re.compile(
-    r"\b(get_user_meta|update_user_meta|add_user_meta|delete_user_meta|wp_insert_user|wp_create_user|wp_update_user|wp_delete_user|set_role|wp_set_auth_cookie)\s*\(",
+    r"\b(get_user_meta|update_user_meta|add_user_meta|delete_user_meta)\s*\(\s*[^,;]+,\s*(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*))",
+)
+
+_USER_ROLE_CALL_RE = re.compile(
+    r"\b(wp_insert_user|wp_create_user|wp_update_user|wp_delete_user|set_role|wp_set_auth_cookie)\s*\(",
 )
 
 _POST_META_CALL_RE = re.compile(
-    r"\b(get_post_meta|update_post_meta|add_post_meta|delete_post_meta|wp_insert_post|wp_update_post|wp_delete_post)\s*\(",
+    r"\b(get_post_meta|update_post_meta|add_post_meta|delete_post_meta)\s*\(\s*[^,;]+,\s*(?:['\"]([A-Za-z0-9_:-]+)['\"]|\$([A-Za-z_][A-Za-z0-9_]*))",
+)
+
+_POST_MUTATION_CALL_RE = re.compile(
+    r"\b(wp_insert_post|wp_update_post|wp_delete_post)\s*\(",
 )
 
 _FILE_OP_CALL_RE = re.compile(
@@ -452,14 +460,26 @@ class WordPressPhpAdapter:
 
                 for m_um in _USER_META_CALL_RE.finditer(body):
                     fn = m_um.group(1).lower()
+                    key = m_um.group(2) or f"<dynamic:${m_um.group(3)}>"
                     op = "READ" if fn.startswith("get_") else ("DELETE" if "delete" in fn else "UPDATE")
                     ln = s_line + body.count("\n", 0, m_um.start())
-                    accesses.append(PKGStateAccess("wp_users_and_roles", "sql_table", op, ln))
+                    accesses.append(PKGStateAccess(f"wp_usermeta:{key}", "kv_or_option", op, ln))
+
+                for m_ur in _USER_ROLE_CALL_RE.finditer(body):
+                    ln = s_line + body.count("\n", 0, m_ur.start())
+                    accesses.append(PKGStateAccess("wp_users_and_roles", "sql_table", "UPDATE", ln))
 
                 for m_pm in _POST_META_CALL_RE.finditer(body):
                     fn = m_pm.group(1).lower()
+                    key = m_pm.group(2) or f"<dynamic:${m_pm.group(3)}>"
                     op = "READ" if fn.startswith("get_") else ("DELETE" if "delete" in fn else "UPDATE")
                     ln = s_line + body.count("\n", 0, m_pm.start())
+                    accesses.append(PKGStateAccess(f"wp_postmeta:{key}", "kv_or_option", op, ln))
+
+                for m_pw in _POST_MUTATION_CALL_RE.finditer(body):
+                    fn = m_pw.group(1).lower()
+                    op = "DELETE" if "delete" in fn else ("INSERT" if "insert" in fn else "UPDATE")
+                    ln = s_line + body.count("\n", 0, m_pw.start())
                     accesses.append(PKGStateAccess("wp_posts_and_meta", "sql_table", op, ln))
 
                 for m_fs in _FILE_OP_CALL_RE.finditer(body):
