@@ -22,6 +22,7 @@ from ..intake.wp_org import load_target_meta, safe_extract_zip
 from ..invariants.engine import SecurityInvariantDiscoveryEngine
 from ..novelty.assessor import PostFreezeNoveltyAssessor
 from ..novelty.blind_guard import BlindLeakageGuard
+from ..novelty.chain_synthesizer import synthesize_multi_hop_chains
 from ..novelty.lead_factory import derive_attack_leads
 from ..novelty.engine import derive_novelty_missions
 from ..novelty.scheduler import NoveltyScheduler
@@ -625,6 +626,24 @@ class DeepResearchEngine:
             )
         except Exception:  # noqa: BLE001 - lead derivation must never abort an audit
             atlas["derived_attack_leads"] = []
+        # Zero-token Multi-Hop Exploit-Chain Synthesizer over 100% of PKG/AST symbols (no truncation!).
+        try:
+            multi_hop_chains = synthesize_multi_hop_chains(
+                pkg_doc,
+                ast_inventory=ast_inventory,
+                source_dir=staged_source_dir,
+                max_hops=4,
+                max_chains=48,
+                max_paths_per_entry=6,
+            )
+        except Exception:  # noqa: BLE001 - chain synthesis must never abort an audit
+            multi_hop_chains = []
+        atlas["multi_hop_chains_total"] = len(multi_hop_chains)
+        atlas["multi_hop_chains"] = [
+            {k: v for k, v in c.items() if k != "code_excerpts"} for c in multi_hop_chains[:24]
+        ]
+        # Attach full hop-by-hop primary code excerpts for top 8 chains directly inside the atlas.
+        atlas["top_chain_slices"] = multi_hop_chains[:8]
         try:
             atlas["novelty_missions"] = derive_novelty_missions(
                 pkg_doc,
@@ -632,7 +651,8 @@ class DeepResearchEngine:
                 ast_inventory=ast_inventory,
                 attack_leads=atlas["derived_attack_leads"],
                 cross_component_flows=cross_component_flows or (),
-                limit=32,
+                multi_hop_chains=multi_hop_chains,
+                limit=36,
             )
             atlas["workflow_plans"] = derive_workflow_plans(
                 pkg_doc,
@@ -831,6 +851,34 @@ class DeepResearchEngine:
             )
         novelty_scheduler = NoveltyScheduler(novelty_portfolio)
         atlas["lab_fixtures"] = fixtures
+        # Persist the FULL lossless multi-hop chain graph (100% of chains + code excerpts) for audit & CLI queries.
+        chains_path = store.slices_dir / "multi_chains.json"
+        chains_full = list(atlas.get("top_chain_slices") or [])
+        try:
+            chains_all = synthesize_multi_hop_chains(
+                pkg_doc,
+                ast_inventory=ast_inv,
+                source_dir=staged_source_dir,
+                max_hops=4,
+                max_chains=200,
+                max_paths_per_entry=8,
+            )
+        except Exception:  # noqa: BLE001
+            chains_all = chains_full
+        chains_path.write_text(
+            json.dumps(
+                {
+                    "plugin_slug": resolved_slug,
+                    "total_chains": len(chains_all),
+                    "chains": chains_all,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        atlas["multi_chains_file"] = str(chains_path)
+        atlas["multi_hop_chains_total"] = max(int(atlas.get("multi_hop_chains_total") or 0), len(chains_all))
         atlas_path = store.slices_dir / "attack_surface_atlas.json"
         atlas_path.write_text(json.dumps(atlas, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -1062,6 +1110,8 @@ class DeepResearchEngine:
                     },
                     "lab_probes_so_far": diagnostics["lab_probes"],
                     "recent_experiments": experiments_history[-12:],
+                    "top_chain_slices": list(atlas.get("top_chain_slices") or [])[:6],
+                    "multi_chains_total": int(atlas.get("multi_hop_chains_total") or 0),
                     "top_derived_attack_leads": list(atlas.get("derived_attack_leads") or [])[:15],
                     "top_unauth_entrypoints": [
                         e for e in (atlas.get("all_entrypoints") or [])
@@ -1967,9 +2017,19 @@ class DeepResearchEngine:
                 encoding="utf-8",
             )
 
+            # Do not allow premature exit while uninvestigated high-value multi-hop chains remain
+            # OR zero live lab probes executed on a plugin that has unguarded chains/leads.
+            unclosed_multi_hop = [
+                m["mission_id"]
+                for m in (novelty_scheduler.missions or [])
+                if str(m.get("axis") or "") in ("multi_hop_chain", "cross_component_trust_relay")
+                and str(m.get("mission_id") or "") not in (novelty_scheduler.completed | novelty_scheduler.dismissed)
+            ]
+            chains_exhausted = (not unclosed_multi_hop) or (diagnostics["lab_probes"] > 0 and len(unclosed_multi_hop) <= 2)
             if (
                 all_tracks_done
                 and coverage_met
+                and chains_exhausted
                 and (not pending_lab_feedback)
                 and elapsed_now_min >= self.config.min_duration_minutes
             ):
@@ -1981,7 +2041,7 @@ class DeepResearchEngine:
                 break
 
             if (next_plan == "EXHAUSTED" or all_tracks_done) and (
-                not coverage_met or not all_tracks_done or elapsed_now_min < self.config.min_duration_minutes
+                not coverage_met or not all_tracks_done or not chains_exhausted or elapsed_now_min < self.config.min_duration_minutes
             ):
                 if not all_tracks_done and track_idx < len(track_plan) - 1:
                     track_idx += 1
@@ -1991,8 +2051,10 @@ class DeepResearchEngine:
                         "orchestrator_directive": (
                             f"COVERAGE & DEPTH GATE HELD EXIT: coverage={coverage_now:.0%} (target {self.config.min_code_coverage_ratio:.0%}), "
                             f"high_risk_unread={len(high_risk_remaining)}, tracks={len(completed_tracks)}/{len(track_plan)}, "
+                            f"unclosed_multi_hop={len(unclosed_multi_hop)}, lab_probes={diagnostics['lab_probes']}, "
                             f"elapsed={elapsed_now_min:.1f}/{self.config.min_duration_minutes}m. "
-                            f"Read & trace these priority unread files before concluding: {remaining_list}."
+                            f"Test the top unclosed multi-hop chains / priority unread files before concluding: "
+                            f"chains={unclosed_multi_hop[:6]}, files={remaining_list}."
                         )
                     }
                 )

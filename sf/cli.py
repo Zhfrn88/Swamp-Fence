@@ -430,6 +430,14 @@ def _build_parser() -> argparse.ArgumentParser:
     pkgr_p.add_argument("--entity-id", default=None, help="Optional state entity ID for peer & reconciler expansion")
     pkgr_p.add_argument("--token-budget", type=int, default=6000)
 
+    pkgq_p = pkg_sub.add_parser("query", help="Query 100% of pkg.sqlite3 graph (callers, writers, readers, entity, chains)")
+    pkgq_p.add_argument("project_or_db", help="Engagement project slug or direct path to pkg.sqlite3")
+    pkgq_p.add_argument("--symbol", default="", help="Find callers/callees/guards for a symbol substring")
+    pkgq_p.add_argument("--entity", default="", help="Find all writers/readers of a state entity substring")
+    pkgq_p.add_argument("--sink", default="", help="List symbols matching a Holiday High-Threat sink substring")
+    pkgq_p.add_argument("--chains", action="store_true", help="Return synthesized multi-hop unguarded chains")
+    pkgq_p.add_argument("--limit", type=int, default=25)
+
     # 8. `sf invariants ...` (v2 Pattern-Free Security Invariant Discovery)
     inv_p = sub.add_parser("invariants", help="v2 Pattern-Free Security Invariant Discovery Engine")
     inv_sub = inv_p.add_subparsers(dest="inv_cmd", required=True)
@@ -1677,6 +1685,59 @@ def main(argv: list[str] | None = None) -> int:
                     token_budget=args.token_budget,
                 )
                 print(json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False))
+                return 0
+
+            if args.pkg_cmd == "query":
+                import sqlite3 as _sq
+
+                target_arg = str(args.project_or_db or "").strip()
+                cand_db = Path(target_arg)
+                if not cand_db.is_file():
+                    eng_store = EngagementStore.for_project(cfg.repo_root, target_arg)
+                    cand_db = eng_store.slices_dir / "pkg.sqlite3"
+                    chains_file = eng_store.slices_dir / "multi_chains.json"
+                else:
+                    chains_file = cand_db.parent / "multi_chains.json"
+                if args.chains:
+                    if not chains_file.is_file():
+                        raise SwampFenceError(f"multi_chains.json tidak ditemukan di {chains_file}")
+                    cdata = json.loads(chains_file.read_text(encoding="utf-8"))
+                    print(json.dumps({"total_chains": cdata.get("total_chains", 0), "chains": (cdata.get("chains") or [])[: max(1, int(args.limit))]}, indent=2, ensure_ascii=False))
+                    return 0
+                if not cand_db.is_file():
+                    raise SwampFenceError(f"pkg.sqlite3 tidak ditemukan di {cand_db}")
+                conn = _sq.connect(str(cand_db))
+                conn.row_factory = _sq.Row
+                try:
+                    out: dict[str, Any] = {"pkg_db": str(cand_db)}
+                    lim = max(1, int(args.limit))
+                    if args.symbol:
+                        pat = f"%{args.symbol}%"
+                        syms = [dict(r) for r in conn.execute("SELECT symbol_id, file, line_start, is_entrypoint, entrypoint_route, default_auth, guards_json, calls_json FROM pkg_symbols WHERE symbol_id LIKE ? LIMIT ?", (pat, lim)).fetchall()]
+                        callers = [dict(r) for r in conn.execute("SELECT src, dst, relation, file, line FROM pkg_edges WHERE dst LIKE ? LIMIT ?", (pat, lim)).fetchall()]
+                        out["symbols"] = syms
+                        out["incoming_edges"] = callers
+                    if args.entity:
+                        pat = f"%{args.entity}%"
+                        ents = [dict(r) for r in conn.execute("SELECT * FROM pkg_state_entities WHERE entity_id LIKE ? OR identifier LIKE ? LIMIT ?", (pat, pat, lim)).fetchall()]
+                        eff = [dict(r) for r in conn.execute("SELECT root_symbol_id, entity_id, operations_json, chain_json, guard_cats_json FROM pkg_effective_accesses WHERE entity_id LIKE ? LIMIT ?", (pat, lim)).fetchall()]
+                        out["entities"] = ents
+                        out["effective_accesses"] = eff
+                    if args.sink:
+                        pat = f"%{args.sink}%"
+                        hits = [dict(r) for r in conn.execute("SELECT symbol_id, file, line_start, is_entrypoint, entrypoint_route, default_auth FROM pkg_symbols WHERE code LIKE ? LIMIT ?", (pat, lim)).fetchall()]
+                        out["sink_hits"] = hits
+                    if not (args.symbol or args.entity or args.sink):
+                        out["counts"] = {
+                            "symbols": conn.execute("SELECT COUNT(*) FROM pkg_symbols").fetchone()[0],
+                            "entrypoints": conn.execute("SELECT COUNT(*) FROM pkg_symbols WHERE is_entrypoint=1").fetchone()[0],
+                            "state_entities": conn.execute("SELECT COUNT(*) FROM pkg_state_entities").fetchone()[0],
+                            "edges": conn.execute("SELECT COUNT(*) FROM pkg_edges").fetchone()[0],
+                            "effective_accesses": conn.execute("SELECT COUNT(*) FROM pkg_effective_accesses").fetchone()[0],
+                        }
+                    print(json.dumps(out, indent=2, ensure_ascii=False))
+                finally:
+                    conn.close()
                 return 0
 
         if args.domain == "invariants":

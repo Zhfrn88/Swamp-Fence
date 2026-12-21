@@ -70,12 +70,47 @@ def derive_novelty_missions(
     ast_inventory: dict[str, Any] | None = None,
     attack_leads: Iterable[dict[str, Any]] = (),
     cross_component_flows: Iterable[dict[str, Any]] = (),
-    limit: int = 32,
+    multi_hop_chains: Iterable[dict[str, Any]] = (),
+    limit: int = 36,
 ) -> list[dict[str, Any]]:
-    """Build bounded, evidence-cited missions from the target's own architecture."""
+    """Build balanced, evidence-cited missions with per-axis quotas so no single axis starves the others."""
     missions: list[NoveltyMission] = []
     symbols = getattr(pkg_doc, "symbols", {}) or {}
     entities = getattr(pkg_doc, "state_entities", {}) or {}
+
+    # 0. Multi-hop unguarded exploit chains (1-to-4 hops across calls, hooks, & persisted state).
+    # Highest priority because these are the exact cross-file bugs plain single-pass AI misses.
+    for chain in multi_hop_chains or ():
+        if not isinstance(chain, dict):
+            continue
+        cid = str(chain.get("chain_id") or "")
+        if not cid:
+            continue
+        hops = list(chain.get("hops") or [])
+        hop_summary = " -> ".join(f"{h.get('symbol_id')} [{h.get('edge_kind')}]" for h in hops)
+        missions.append(
+            NoveltyMission(
+                mission_id=f"NM-{cid}",
+                axis="multi_hop_chain",
+                hypothesis=(
+                    f"Unguarded {chain.get('hop_count', len(hops))}-hop chain from `{chain.get('entry_auth')}` "
+                    f"`{chain.get('entry_symbol')}` ({chain.get('entry_route')}) to `{chain.get('sink_class')}` "
+                    f"`{chain.get('sink_function')}` at `{chain.get('sink_file')}:{chain.get('sink_line')}` "
+                    f"via: {hop_summary}."
+                ),
+                evidence=[
+                    {"chain_id": cid, "shared_entities": chain.get("shared_entities") or [], "weakness_flags": chain.get("weakness_flags") or []},
+                    *[{"symbol_id": h.get("symbol_id"), "file": h.get("file"), "line": h.get("line"), "edge_kind": h.get("edge_kind")} for h in hops[:4]],
+                ],
+                checks=[
+                    "Verify every hop's guard condition in full (including constructors, parent callers, and filters).",
+                    "Design a benign Docker lab probe hitting the entry route (with setup_requests if STATE_RELAY).",
+                    "Include explicit non-vacuous assertions and a counterfactual control before promoting.",
+                ],
+                suggested_actors=[str(chain.get("entry_auth") or "unauthenticated"), "subscriber"],
+                priority=min(120.0, float(chain.get("priority") or 98.0)),
+            )
+        )
 
     # 1. State-machine confusion. A low-privilege writer and a lifecycle transition are
     # more interesting than a single sink because the privileged consumer may trust the
@@ -192,5 +227,52 @@ def derive_novelty_missions(
             )
         )
 
-    missions.sort(key=lambda m: (-m.priority, m.mission_id))
-    return [m.to_dict() for m in missions[: max(1, int(limit))]]
+    # Per-axis balanced selection so no single axis (e.g. peer_guard_asymmetry) can evict
+    # multi-hop chains, cross-component relays, state-machine confusion, or dynamic boundaries.
+    by_axis: dict[str, list[NoveltyMission]] = {}
+    for m in missions:
+        by_axis.setdefault(m.axis, []).append(m)
+    for bucket in by_axis.values():
+        bucket.sort(key=lambda m: (-m.priority, m.mission_id))
+
+    axis_order = (
+        "multi_hop_chain",
+        "cross_component_trust_relay",
+        "state_machine_confusion",
+        "dynamic_boundary_reconstruction",
+        "peer_guard_asymmetry",
+    )
+    axis_quotas = {
+        "multi_hop_chain": 12,
+        "cross_component_trust_relay": 8,
+        "state_machine_confusion": 6,
+        "dynamic_boundary_reconstruction": 6,
+        "peer_guard_asymmetry": 8,
+    }
+    cap = max(1, int(limit))
+    selected: list[NoveltyMission] = []
+    used_ids: set[str] = set()
+
+    for ax in axis_order:
+        quota = axis_quotas.get(ax, 4)
+        for m in (by_axis.get(ax) or ())[:quota]:
+            if len(selected) >= cap:
+                break
+            if m.mission_id not in used_ids:
+                selected.append(m)
+                used_ids.add(m.mission_id)
+
+    # Backfill remaining capacity with highest-priority unselected missions across all axes.
+    if len(selected) < cap:
+        rest = sorted(
+            (m for m in missions if m.mission_id not in used_ids),
+            key=lambda m: (-m.priority, m.mission_id),
+        )
+        for m in rest:
+            if len(selected) >= cap:
+                break
+            selected.append(m)
+            used_ids.add(m.mission_id)
+
+    selected.sort(key=lambda m: (-m.priority, m.mission_id))
+    return [m.to_dict() for m in selected]

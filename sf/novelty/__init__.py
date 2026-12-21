@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .assessor import NoveltyAssessmentResult, PostFreezeNoveltyAssessor
 from .blind_guard import BlindLeakageGuard, BlindModeViolationError
+from .chain_synthesizer import MultiHopChain, synthesize_multi_hop_chains
 from .lead_factory import AttackLead, LeadFactory, derive_attack_leads
 from .engine import NoveltyMission, derive_novelty_missions
 from .scheduler import NoveltyScheduler
@@ -15,9 +16,11 @@ __all__ = [
     "BlindLeakageGuard",
     "BlindModeViolationError",
     "LeadFactory",
+    "MultiHopChain",
     "NoveltyAssessmentResult",
     "PostFreezeNoveltyAssessor",
     "derive_attack_leads",
+    "synthesize_multi_hop_chains",
     "NoveltyMission",
     "derive_novelty_missions",
     "NoveltyScheduler",
