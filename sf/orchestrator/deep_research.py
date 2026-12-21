@@ -932,8 +932,9 @@ class DeepResearchEngine:
         session_file: Path | None = None
         rounds_in_session = 0
         session_rotated_this_round = False
-        MAX_ROUNDS_PER_SESSION = 8
-        MAX_SESSION_INPUT_TOKENS = 110_000
+        is_1m_context = "/harbor/" in str(self.analyst_model or "").lower()
+        MAX_ROUNDS_PER_SESSION = 14 if is_1m_context else 8
+        MAX_SESSION_INPUT_TOKENS = 280_000 if is_1m_context else 110_000
         completed_tracks: list[str] = []
         read_files_seen: set[str] = set()
         dismissed_notes: list[dict[str, Any]] = []
@@ -2219,17 +2220,23 @@ class DeepResearchEngine:
                 and str(m.get("mission_id") or "") not in (novelty_scheduler.completed | novelty_scheduler.dismissed)
             ]
             chains_exhausted = (not unclosed_multi_hop) or (diagnostics["lab_probes"] > 0 and len(unclosed_multi_hop) <= 2)
+            full_code_exhausted = (
+                coverage_now >= 0.98
+                and focus_coverage_now >= 1.0
+                and not high_risk_remaining
+                and diagnostics["lab_probes"] >= 1
+                and len(completed_tracks) >= 4
+                and (chains_exhausted or round_num >= 24)
+            )
             if (
-                all_tracks_done
-                and coverage_met
-                and chains_exhausted
-                and (not pending_lab_feedback)
-                and elapsed_now_min >= self.config.min_duration_minutes
-            ):
+                (all_tracks_done and coverage_met and chains_exhausted)
+                or full_code_exhausted
+            ) and (not pending_lab_feedback) and elapsed_now_min >= self.config.min_duration_minutes:
                 final_status = "COMPLETED"
+                reason_tag = "All tracks" if all_tracks_done else f"Full code exhaustion ({len(completed_tracks)}/{len(track_plan)} tracks)"
                 self._emit_live(
                     journal_file,
-                    f"[DEEP DONE] All {len(track_plan)} tracks + {focus_coverage_now:.0%} focus coverage ({coverage_now:.0%} raw) completed in {elapsed_now_min:.1f}m.",
+                    f"[DEEP DONE] {reason_tag} + {focus_coverage_now:.0%} focus coverage ({coverage_now:.0%} raw) completed in {elapsed_now_min:.1f}m.",
                 )
                 break
 
